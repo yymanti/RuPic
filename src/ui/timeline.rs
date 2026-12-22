@@ -1018,7 +1018,7 @@ pub fn show_timeline(
                                         CornerRadius::same(2),
                                         bc,
                                     );
-                                    if m_resp.on_hover_tip(format!("{sy} 年 {sm:02} 月 · {m_total} 张")).clicked() {
+                                    if m_resp.on_hover_tip(format!("{sy:04}/{sm:02} · {m_total}")).clicked() {
                                         time_tree.selected = if m_active { TimeFilter::All } else { TimeFilter::Month(sy, sm) };
                                     }
                                     for (day, d_count) in days_map.into_iter().rev() {
@@ -1037,7 +1037,7 @@ pub fn show_timeline(
                                             CornerRadius::same(2),
                                             dc,
                                         );
-                                        if d_resp.on_hover_tip(format!("{sm:02} 月 {day:02} 日 · {d_count} 张")).clicked() {
+                                        if d_resp.on_hover_tip(format!("{sm:02}/{day:02} · {d_count}")).clicked() {
                                             time_tree.selected = if d_active { TimeFilter::Month(sy, sm) } else { TimeFilter::Day(sy, sm, day) };
                                         }
                                     }
@@ -1066,7 +1066,7 @@ pub fn show_timeline(
                                             CornerRadius::same(2),
                                             bc,
                                         );
-                                        if y_resp.on_hover_tip(format!("{year} 年 · {y_count} 张")).clicked() {
+                                        if y_resp.on_hover_tip(format!("{year} · {y_count}")).clicked() {
                                             time_tree.selected = if y_active { TimeFilter::All } else { TimeFilter::Year(year) };
                                         }
                                         for (month, m_count) in months_map.into_iter().rev() {
@@ -1084,7 +1084,7 @@ pub fn show_timeline(
                                                 CornerRadius::same(2),
                                                 mc,
                                             );
-                                            if m_resp.on_hover_tip(format!("{year} 年 {month:02} 月 · {m_count} 张")).clicked() {
+                                            if m_resp.on_hover_tip(format!("{year}/{month:02} · {m_count}")).clicked() {
                                                 time_tree.selected = TimeFilter::Month(year, month);
                                             }
                                         }
@@ -1415,7 +1415,7 @@ fn render_timeline_gallery(
                             resp.context_menu(|ui| {
                                 ui.set_min_width(160.0);
                                 if is_multi {
-                                    if ui.button(format!("复制选中路径 ({})", selected_paths.len())).clicked() {
+                                    if ui.button(format!("{} ({})", crate::i18n::tr(crate::i18n::Tr::CopyImagePath), selected_paths.len())).clicked() {
                                         let joined = records
                                             .iter()
                                             .filter(|r| selected_paths.contains(&r.path))
@@ -1425,7 +1425,7 @@ fn render_timeline_gallery(
                                         ctx.copy_text(joined);
                                         ui.close_menu();
                                     }
-                                    if ui.button(format!("删除选中项至回收站 ({})", selected_paths.len())).clicked() {
+                                    if ui.button(format!("{} ({})", crate::i18n::tr(crate::i18n::Tr::DeleteToRecycle), selected_paths.len())).clicked() {
                                         action.delete_selected = true;
                                         ui.close_menu();
                                     }
@@ -1433,7 +1433,7 @@ fn render_timeline_gallery(
                                         let (idx, ref name) = ai_providers[0];
                                         if ui
                                             .button(format!(
-                                                "调用 AI 批量处理：{name} ({})",
+                                                "{}: {name} ({})", crate::i18n::tr(crate::i18n::Tr::CallAiBatch),
                                                 selected_paths.len()
                                             ))
                                             .clicked()
@@ -1448,7 +1448,7 @@ fn render_timeline_gallery(
                                         }
                                     } else if ai_providers.len() > 1 {
                                         ui.menu_button(
-                                            format!("调用 AI 批量处理 ({})", selected_paths.len()),
+                                            format!("{} ({})", crate::i18n::tr(crate::i18n::Tr::CallAiBatch), selected_paths.len()),
                                             |ui| {
                                                 for (idx, name) in ai_providers {
                                                     if ui.button(name).clicked() {
@@ -1495,7 +1495,7 @@ fn render_timeline_gallery(
                                 }
                                 if ai_providers.len() == 1 {
                                     let (idx, ref name) = ai_providers[0];
-                                    if ui.button(format!("调用 AI 模型：{name}")).clicked() {
+                                    if ui.button(format!("{}: {name}", crate::i18n::tr(crate::i18n::Tr::CallAiModel))).clicked() {
                                         action.ai_vision_single = Some((rec.path.clone(), idx));
                                         ui.close_menu();
                                     }

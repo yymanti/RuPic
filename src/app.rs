@@ -750,10 +750,11 @@ impl RuPicApp {
         self.ai_window_open = true;
         if paths.len() > 1 {
             self.ai_manager.pending_paths = paths;
-            self.ai_manager.status = format!(
-                "已选 {} 张图片，点击「开始识别」",
-                self.ai_manager.pending_paths.len()
-            );
+            self.ai_manager.status = if crate::i18n::is_english() {
+                format!("{} image(s) selected, click 'Start OCR'", self.ai_manager.pending_paths.len())
+            } else {
+                format!("已选 {} 张图片，点击「开始识别」", self.ai_manager.pending_paths.len())
+            };
         } else {
             self.ai_manager.pending_paths.clear();
             let active_model = self.ai_profile.active_provider().model.clone();
@@ -762,9 +763,9 @@ impl RuPicApp {
                 .results_cache
                 .contains_key(&(paths[0].clone(), active_model));
             self.ai_manager.status = if has_cache {
-                "已加载缓存结果".to_owned()
+                crate::i18n::t("已加载缓存结果", "Cached result loaded").to_owned()
             } else {
-                "待机".to_owned()
+                crate::i18n::t("待机", "Idle").to_owned()
             };
         }
     }
@@ -1276,7 +1277,7 @@ impl RuPicApp {
                             let name = path
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .unwrap_or("未命名");
+                                .unwrap_or_else(|| crate::i18n::t("未命名", "Untitled"));
                             let meta_line = if let Some(d) =
                                 self.cache.get_full(path, self.current_page)
                             {
@@ -1290,7 +1291,7 @@ impl RuPicApp {
                                 }
                                 if d.page_count > 1 {
                                     parts.push(format!(
-                                        "第 {}/{} 页",
+                                        "{} {}/{}", crate::i18n::t("页", "Page"),
                                         d.current_page + 1,
                                         d.page_count
                                     ));
@@ -1301,9 +1302,9 @@ impl RuPicApp {
                                     .map(|m| theme::format_bytes(m.len()))
                                     .unwrap_or_default();
                                 if size.is_empty() {
-                                    "正在读取...".to_owned()
+                                    crate::i18n::t("正在读取...", "Loading...").to_owned()
                                 } else {
-                                    format!("{size} · 正在载入...")
+                                    format!("{size} · {}", crate::i18n::t("正在载入...", "Loading..."))
                                 }
                             };
 
@@ -1564,7 +1565,7 @@ impl RuPicApp {
                                     .color(theme::text_muted()),
                             );
                             ui.add_space(6.0);
-                            theme::keycap(ui, crate::i18n::t("Ctrl+滚轮", "Ctrl+Wheel"));
+                            theme::keycap(ui, crate::i18n::t(crate::i18n::t("Ctrl+滚轮", "Ctrl+Wheel"), "Ctrl+Wheel"));
                             ui.label(
                                 egui::RichText::new(crate::i18n::t("缩放网格", "Grid Size"))
                                     .size(11.0)
@@ -1612,9 +1613,13 @@ impl RuPicApp {
                         self.files.len()
                     };
                     let label = if self.selected_paths.len() > 1 {
-                        format!("已选 {} / 共 {count} 张", self.selected_paths.len())
+                        format!("{} / {count}", self.selected_paths.len())
+                    } else {
+                        if crate::i18n::is_english() {
+                        format!("{count} items")
                     } else {
                         format!("共 {count} 张")
+                    }
                     };
                     ui.allocate_new_ui(
                         egui::UiBuilder::new()
@@ -1641,9 +1646,9 @@ impl RuPicApp {
                         theme::keycap(
                             ui,
                             if self.wheel_switch_image {
-                                "Ctrl+滚轮"
+                                crate::i18n::t("Ctrl+滚轮", "Ctrl+Wheel")
                             } else {
-                                "滚轮"
+                                crate::i18n::t("滚轮", "Wheel")
                             },
                         );
                         ui.label(
@@ -1788,7 +1793,7 @@ impl RuPicApp {
                             }
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "页 {}/{}",
+                                    "{} {}/{}", crate::i18n::t("页", "Page"),
                                     self.current_page + 1,
                                     tiff_pages
                                 ))
@@ -2095,7 +2100,11 @@ impl eframe::App for RuPicApp {
                                             });
                                             ui.add_space(4.0);
                                             for p in self.recent_paths.iter().take(6) {
-                                                let tag = if p.is_dir() { "文件夹" } else { "文件" };
+                                                let tag = if p.is_dir() {
+                                                    crate::i18n::t("文件夹", "Folder")
+                                                } else {
+                                                    crate::i18n::t("文件", "File")
+                                                };
                                                 let disp = format!("[{tag}] {}", p.display());
                                                 let row = ui
                                                     .add_sized(
@@ -2793,7 +2802,7 @@ impl eframe::App for RuPicApp {
                             if let Some(err) = self.cache.get_error(path, self.current_page) {
                                 ui.centered_and_justified(|ui| {
                                     ui.label(
-                                        egui::RichText::new(format!("加载失败：{err}"))
+                                        egui::RichText::new(format!("{}{err}", crate::i18n::t("加载失败：", "Load failed: ")))
                                             .color(Color32::from_rgb(248, 113, 113)),
                                     );
                                 });
@@ -3100,16 +3109,16 @@ impl eframe::App for RuPicApp {
                 )
                 .show(ctx, |ui| {
                     ui.label(
-                        egui::RichText::new("开始全设备扫描前，请选择过滤选项（后续可在设置面板中随时修改）：")
+                        egui::RichText::new(crate::i18n::t("开始全设备扫描前，请选择过滤选项（后续可在设置面板中随时修改）：", "Choose filter options before scanning (editable in Settings):"))
                             .size(12.0)
                             .color(theme::text_muted()),
                     );
                     ui.add_space(10.0);
-                    ui.checkbox(&mut self.filter_small_images, "过滤小图片（< 15 KB 或 < 128×128）");
-                    ui.checkbox(&mut self.filter_corrupt_images, "过滤已损坏的图片");
+                    ui.checkbox(&mut self.filter_small_images, crate::i18n::t("过滤小图片（< 15 KB 或 < 128×128）", "Filter small images (< 15 KB or < 128×128)"));
+                    ui.checkbox(&mut self.filter_corrupt_images, crate::i18n::t("过滤已损坏的图片", "Filter corrupted images"));
                     ui.checkbox(
                         &mut self.avoid_network_and_cloud,
-                        "避开网络位置与云端占位文件（OneDrive 等）",
+                        crate::i18n::t("避开网络位置与云端占位文件（OneDrive 等）", "Skip network & cloud placeholders (OneDrive, etc.)"),
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {

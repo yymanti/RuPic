@@ -564,7 +564,7 @@ pub fn show_browser(
                                 .path
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .unwrap_or_else(|| node.path.to_str().unwrap_or("文件夹"));
+                                .unwrap_or_else(|| node.path.to_str().unwrap_or(crate::i18n::t("文件夹", "Folder")));
                             let text_x = icon_x + 11.0;
                             let text_rect = Rect::from_min_max(
                                 Pos2::new(text_x, row_rect.top()),
@@ -606,7 +606,7 @@ pub fn show_browser(
                                 }
                                 if ai_providers.len() == 1 {
                                     let (idx, ref name) = ai_providers[0];
-                                    if ui.button(format!("调用 AI 批量处理：{name}")).clicked() {
+                                    if ui.button(format!("{}: {name}", crate::i18n::tr(crate::i18n::Tr::CallAiBatch))).clicked() {
                                         action.ai_vision_dir = Some((node.path.clone(), idx));
                                         ui.close_menu();
                                     }
@@ -1179,7 +1179,7 @@ pub fn show_browser(
                         resp.context_menu(|ui| {
                             ui.set_min_width(160.0);
                             if is_multi {
-                                if ui.button(format!("复制选中路径 ({})", selected_paths.len())).clicked() {
+                                if ui.button(format!("{} ({})", crate::i18n::tr(crate::i18n::Tr::CopyImagePath), selected_paths.len())).clicked() {
                                     let joined = files
                                         .iter()
                                         .filter(|p| selected_paths.contains(*p))
@@ -1189,7 +1189,7 @@ pub fn show_browser(
                                     ctx.copy_text(joined);
                                     ui.close_menu();
                                 }
-                                if ui.button(format!("删除选中项至回收站 ({})", selected_paths.len())).clicked() {
+                                if ui.button(format!("{} ({})", crate::i18n::tr(crate::i18n::Tr::DeleteToRecycle), selected_paths.len())).clicked() {
                                     action.delete_selected = true;
                                     ui.close_menu();
                                 }
@@ -1197,7 +1197,7 @@ pub fn show_browser(
                                     let (idx, ref name) = ai_providers[0];
                                     if ui
                                         .button(format!(
-                                            "调用 AI 批量处理：{name} ({})",
+                                            "{}: {name} ({})", crate::i18n::tr(crate::i18n::Tr::CallAiBatch),
                                             selected_paths.len()
                                         ))
                                         .clicked()
@@ -1212,7 +1212,7 @@ pub fn show_browser(
                                     }
                                 } else if ai_providers.len() > 1 {
                                     ui.menu_button(
-                                        format!("调用 AI 批量处理 ({})", selected_paths.len()),
+                                        format!("{} ({})", crate::i18n::tr(crate::i18n::Tr::CallAiBatch), selected_paths.len()),
                                         |ui| {
                                             for (idx, name) in ai_providers {
                                                 if ui.button(name).clicked() {
@@ -1256,7 +1256,7 @@ pub fn show_browser(
                             }
                             if ai_providers.len() == 1 {
                                 let (idx, ref name) = ai_providers[0];
-                                if ui.button(format!("调用 AI 模型：{name}")).clicked() {
+                                if ui.button(format!("{}: {name}", crate::i18n::tr(crate::i18n::Tr::CallAiModel))).clicked() {
                                     action.ai_vision_single = Some((path.clone(), idx));
                                     ui.close_menu();
                                 }

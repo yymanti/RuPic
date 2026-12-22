@@ -103,22 +103,22 @@ pub enum EditOp {
 impl EditOp {
     pub fn label(&self) -> String {
         match self {
-            EditOp::RotateCw => "顺时针旋转 90°".to_owned(),
-            EditOp::RotateCcw => "逆时针旋转 90°".to_owned(),
-            EditOp::Crop { .. } => "裁切".to_owned(),
-            EditOp::Line { .. } => "添加线条".to_owned(),
-            EditOp::Arrow { .. } => "添加箭头".to_owned(),
+            EditOp::RotateCw => crate::i18n::t("顺时针旋转 90°", "Rotate CW 90°").to_owned(),
+            EditOp::RotateCcw => crate::i18n::t("逆时针旋转 90°", "Rotate CCW 90°").to_owned(),
+            EditOp::Crop { .. } => crate::i18n::t("裁切", "Crop").to_owned(),
+            EditOp::Line { .. } => crate::i18n::t("添加线条", "Add Line").to_owned(),
+            EditOp::Arrow { .. } => crate::i18n::t("添加箭头", "Add Arrow").to_owned(),
             EditOp::Rect { shape, .. } => match shape {
-                ShapeKind::Rect => "添加矩形".to_owned(),
-                ShapeKind::RoundedRect => "添加圆角矩形".to_owned(),
-                ShapeKind::Ellipse => "添加椭圆".to_owned(),
+                ShapeKind::Rect => crate::i18n::t("添加矩形", "Add Rectangle").to_owned(),
+                ShapeKind::RoundedRect => crate::i18n::t("添加圆角矩形", "Add Rounded Rect").to_owned(),
+                ShapeKind::Ellipse => crate::i18n::t("添加椭圆", "Add Ellipse").to_owned(),
             },
             EditOp::Freehand { brush, .. } => match brush {
-                BrushKind::Pen => "添加涂鸦".to_owned(),
-                BrushKind::Calligraphy => "毛笔涂鸦".to_owned(),
-                BrushKind::Neon => "霓虹笔涂鸦".to_owned(),
+                BrushKind::Pen => crate::i18n::t("添加涂鸦", "Add Pen").to_owned(),
+                BrushKind::Calligraphy => crate::i18n::t("毛笔涂鸦", "Calligraphy").to_owned(),
+                BrushKind::Neon => crate::i18n::t("霓虹笔涂鸦", "Neon Brush").to_owned(),
             },
-            EditOp::Erase { .. } => "橡皮擦除".to_owned(),
+            EditOp::Erase { .. } => crate::i18n::t("橡皮擦除", "Erase").to_owned(),
         }
     }
 }
@@ -473,7 +473,7 @@ impl EditSession {
 
     pub fn save_to(&self, target: &Path) -> Result<(), String> {
         let img = image::RgbaImage::from_raw(self.cur_w, self.cur_h, self.cur_rgba.clone())
-            .ok_or_else(|| "图像缓冲区尺寸无效".to_owned())?;
+            .ok_or_else(|| crate::i18n::t("图像缓冲区尺寸无效", "Invalid buffer size").to_owned())?;
         let ext = target
             .extension()
             .and_then(|e| e.to_str())
@@ -481,9 +481,9 @@ impl EditSession {
             .unwrap_or_default();
         if matches!(ext.as_str(), "jpg" | "jpeg" | "bmp") {
             let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-            rgb.save(target).map_err(|e| format!("保存失败：{e}"))
+            rgb.save(target).map_err(|e| format!("{}{e}", crate::i18n::t("保存失败：", "Save failed: ")))
         } else {
-            img.save(target).map_err(|e| format!("保存失败：{e}"))
+            img.save(target).map_err(|e| format!("{}{e}", crate::i18n::t("保存失败：", "Save failed: ")))
         }
     }
 }
@@ -1138,11 +1138,11 @@ pub fn show_edit_floating_bars(
                                 .unwrap_or("edited.png");
                             if let Some(target) = rfd::FileDialog::new()
                                 .set_file_name(default_name)
-                                .add_filter("图片文件", &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"])
+                                .add_filter(crate::i18n::t("图片文件", "Images"), &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"])
                                 .save_file()
                             {
                                 match session.save_to(&target) {
-                                    Ok(()) => session.status_msg = Some("已另存".to_owned()),
+                                    Ok(()) => session.status_msg = Some(crate::i18n::t("已另存", "Saved as").to_owned()),
                                     Err(e) => session.status_msg = Some(e),
                                 }
                             }
@@ -1167,7 +1167,7 @@ pub fn show_edit_floating_bars(
                         if oresp.on_hover_tip(crate::i18n::t("覆盖保存", "Save")).clicked() {
                             match session.save_to(&session.path) {
                                 Ok(()) => {
-                                    session.status_msg = Some("已保存".to_owned());
+                                    session.status_msg = Some(crate::i18n::t("已保存", "Saved").to_owned());
                                     action.saved_overwrite = true;
                                 }
                                 Err(e) => session.status_msg = Some(e),
@@ -1228,7 +1228,7 @@ pub fn show_edit_floating_bars(
                             if session.tool == EditTool::Crop {
                                 // 裁切比例预设（线框图标 + 正下方直接显示比例数值）
                                 let presets = [
-                                    (CropAspect::Free, Vec2::new(14.0, 10.0), "自由"),
+                                    (CropAspect::Free, Vec2::new(14.0, 10.0), crate::i18n::t("自由", "Free")),
                                     (CropAspect::Ratio1x1, Vec2::new(11.0, 11.0), "1:1"),
                                     (CropAspect::Ratio4x3, Vec2::new(14.0, 10.5), "4:3"),
                                     (CropAspect::Ratio16x9, Vec2::new(16.0, 9.0), "16:9"),
@@ -1325,7 +1325,7 @@ pub fn show_edit_floating_bars(
                             }
 
                             // 组 2：粗细
-                            for (w, rad, tip) in [(2.5_f32, 2.5_f32, "细"), (4.5, 4.0, "中"), (8.0, 5.8, "粗")] {
+                            for (w, rad, tip) in [(2.5_f32, 2.5_f32, crate::i18n::t("细", "Thin")), (4.5, 4.0, crate::i18n::t("中", "Medium")), (8.0, 5.8, crate::i18n::t("粗", "Thick"))] {
                                 let active = (session.stroke_width - w).abs() < 0.2;
                                 if tool_btn(ui, active, true, |p, r, fg| {
                                     p.circle_filled(r.center(), rad, fg);
@@ -1402,7 +1402,7 @@ pub fn show_edit_floating_bars(
                                 if tool_btn(ui, session.brush_kind == BrushKind::Pen, true, |p, r, fg| {
                                     p.circle_filled(r.center(), 3.4, fg);
                                 })
-                                .on_hover_tip("硬边画笔")
+                                .on_hover_tip(crate::i18n::t("硬边画笔", "Hard Pen"))
                                 .clicked()
                                 {
                                     session.brush_kind = BrushKind::Pen;
@@ -1420,7 +1420,7 @@ pub fn show_edit_floating_bars(
                                     ];
                                     p.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
                                 })
-                                .on_hover_tip("毛笔笔刷（速度感粗细变化）")
+                                .on_hover_tip(crate::i18n::t("毛笔笔刷（速度感粗细变化）", "Calligraphy Brush"))
                                 .clicked()
                                 {
                                     session.brush_kind = BrushKind::Calligraphy;
@@ -1432,7 +1432,7 @@ pub fn show_edit_floating_bars(
                                     p.circle_filled(c, 4.4, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180));
                                     p.circle_filled(c, 2.2, fg);
                                 })
-                                .on_hover_tip("霓虹发光笔")
+                                .on_hover_tip(crate::i18n::t("霓虹发光笔", "Neon Glow Brush"))
                                 .clicked()
                                 {
                                     session.brush_kind = BrushKind::Neon;
