@@ -1,0 +1,2830 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, Key, Margin, ResizeDirection, Sense, Stroke, Vec2,
+};
+
+use crate::cache::{ImageCache, ImageKey};
+use crate::cli::LaunchMode;
+use crate::config::{AppConfig, GalleryLayout, LastView, SearchScope, SortBy, StartupScreen, ThemeMode};
+use crate::device_scanner::{self, DeviceScanner};
+use crate::fonts;
+use crate::library_db::{LibraryDb, PhotoRecord};
+use crate::scanner;
+use crate::ui::browser;
+use crate::ui::editor;
+use crate::ui::filmstrip::{self, DockSide};
+use crate::ui::icons;
+use crate::ui::info_panel;
+use crate::ui::settings_panel;
+use crate::ui::theme::{self, HoverTipExt};
+use crate::ui::timeline;
+use crate::ui::viewer::{self, ViewerState};
+
+const MAX_FULL_CACHE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_THUMB_CACHE_ITEMS: usize = 600;
+
+/// 窗口类型：主界面窗口（图库/内嵌看图）vs 独立看图窗口
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    Main,
+    StandaloneViewer,
+}
+
+fn spawn_new_viewer_window(path: &Path) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg(path).spawn();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryTab {
+    Folders,
+    Timeline,
+}
+
+enum CloudEvent {
+    FileProgress(PathBuf, f32),
+    FileDone(PathBuf),
+    DirDone(PathBuf),
+}
+
+pub struct RuPicApp {
+    hwnd: Option<isize>,
+    window_kind: WindowKind,
+    library_tab: LibraryTab,
+    /// 仅在 Main 窗口有效：true 时强制回到欢迎主界面
+    force_home: bool,
+    /// 仅在 Main 窗口有效：true 时右下角整栏显示大图（也支持缩略图底栏）
+    embedded_viewer: bool,
+    centered_once: bool,
+    theme_mode: ThemeMode,
+    last_ipc_poll: std::time::Instant,
+
+    device_scanner: DeviceScanner,
+    timeline_records: Vec<PhotoRecord>,
+    time_tree: timeline::TimeTreeState,
+    was_scanning: bool,
+    last_timeline_refresh: std::time::Instant,
+    info_just_opened: bool,
+
+    current_dir: Option<PathBuf>,
+    dir_tree: browser::DirTreeState,
+    folder_capped: bool,
+    recursive_active: bool,
+
+    files: Vec<PathBuf>,
+    current_index: usize,
+    current_page: usize,
+    scroll_filmstrip_to_active: bool,
+
+    cache: ImageCache,
+    full_textures: HashMap<ImageKey, egui::TextureHandle>,
+    thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
+
+    viewer: ViewerState,
+    borderless: bool,
+    fullscreen: bool,
+    always_on_top: bool,
+    show_filmstrip: bool,
+    show_checkerboard: bool,
+    filmstrip_dock: DockSide,
+    gallery_layout: GalleryLayout,
+    sort_by: SortBy,
+    thumb_size: f32,
+    show_dir_tree: bool,
+    show_info: bool,
+    show_settings: bool,
+    recursive_default: bool,
+    has_scanned_once: bool,
+    filter_small_images: bool,
+    min_image_edge: u32,
+    min_image_kb: u64,
+    filter_corrupt_images: bool,
+    avoid_network_and_cloud: bool,
+    custom_excluded_dirs: Vec<PathBuf>,
+    wheel_switch_image: bool,
+    enable_icc_color_mgmt: bool,
+    edit_session: Option<editor::EditSession>,
+    startup_screen: StartupScreen,
+    last_view: LastView,
+    hidden_dirs: Vec<PathBuf>,
+    custom_accent: Option<(u8, u8, u8)>,
+    selected_timeline_path: Option<PathBuf>,
+    selected_paths: HashSet<PathBuf>,
+    selection_anchor: Option<PathBuf>,
+    search_query: String,
+    search_scope: SearchScope,
+    focus_search: bool,
+    last_normal_size: Option<Vec2>,
+    cloud_done_tx: crossbeam_channel::Sender<CloudEvent>,
+    cloud_done_rx: crossbeam_channel::Receiver<CloudEvent>,
+    downloading_files: HashMap<PathBuf, f32>,
+    downloading_dirs: HashSet<PathBuf>,
+    show_scan_prompt: bool,
+    last_dir: Option<PathBuf>,
+    recent_paths: Vec<PathBuf>,
+    shell_status_msg: Option<String>,
+    anim_key: Option<ImageKey>,
+    anim_frame_idx: usize,
+    anim_last_step: std::time::Instant,
+    anim_texture: Option<egui::TextureHandle>,
+}
+
+impl RuPicApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: LaunchMode) -> Self {
+        let cfg = AppConfig::load();
+        fonts::configure_fonts(&cc.egui_ctx);
+        theme::init_system_accent();
+        theme::set_custom_accent(&cc.egui_ctx, cfg.custom_accent);
+        theme::set_theme_mode(&cc.egui_ctx, cfg.theme_mode);
+        theme::apply_win11_rounded_corners(cc);
+
+        #[cfg(target_os = "windows")]
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+        };
+        #[cfg(not(target_os = "windows"))]
+        let hwnd: Option<isize> = None;
+
+        let mut app = Self {
+            hwnd,
+            window_kind: WindowKind::Main,
+            library_tab: LibraryTab::Folders,
+            force_home: false,
+            embedded_viewer: false,
+            centered_once: false,
+            theme_mode: cfg.theme_mode,
+            last_ipc_poll: std::time::Instant::now(),
+            device_scanner: DeviceScanner::default(),
+            timeline_records: Vec::new(),
+            time_tree: timeline::TimeTreeState::default(),
+            was_scanning: false,
+            last_timeline_refresh: std::time::Instant::now(),
+            info_just_opened: false,
+            current_dir: None,
+            dir_tree: browser::DirTreeState::default(),
+            folder_capped: false,
+            recursive_active: cfg.recursive_default,
+            files: Vec::new(),
+            current_index: 0,
+            current_page: 0,
+            scroll_filmstrip_to_active: false,
+            cache: ImageCache::new(MAX_FULL_CACHE_BYTES, MAX_THUMB_CACHE_ITEMS),
+            full_textures: HashMap::new(),
+            thumb_textures: HashMap::new(),
+            viewer: ViewerState::default(),
+            borderless: false,
+            fullscreen: false,
+            always_on_top: false,
+            show_filmstrip: true,
+            show_checkerboard: false,
+            filmstrip_dock: cfg.filmstrip_dock,
+            gallery_layout: cfg.gallery_layout,
+            sort_by: cfg.sort_by,
+            thumb_size: cfg.thumb_size,
+            show_dir_tree: cfg.show_dir_tree,
+            show_info: false,
+            show_settings: false,
+            recursive_default: cfg.recursive_default,
+            has_scanned_once: cfg.has_scanned_once,
+            filter_small_images: cfg.filter_small_images,
+            min_image_edge: cfg.min_image_edge,
+            min_image_kb: cfg.min_image_kb,
+            filter_corrupt_images: cfg.filter_corrupt_images,
+            avoid_network_and_cloud: cfg.avoid_network_and_cloud,
+            custom_excluded_dirs: cfg.custom_excluded_dirs,
+            wheel_switch_image: cfg.wheel_switch_image,
+            enable_icc_color_mgmt: cfg.enable_icc_color_mgmt,
+            edit_session: None,
+            startup_screen: cfg.startup_screen,
+            last_view: cfg.last_view,
+            hidden_dirs: cfg.hidden_dirs,
+            custom_accent: cfg.custom_accent,
+            selected_timeline_path: None,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
+            search_query: String::new(),
+            search_scope: SearchScope::CurrentFolder,
+            focus_search: false,
+            last_normal_size: None,
+            cloud_done_tx: {
+                let (tx, _rx) = crossbeam_channel::unbounded();
+                tx
+            },
+            cloud_done_rx: {
+                let (_tx, rx) = crossbeam_channel::unbounded();
+                rx
+            },
+            downloading_files: HashMap::new(),
+            downloading_dirs: HashSet::new(),
+            show_scan_prompt: false,
+            last_dir: cfg.last_dir,
+            recent_paths: cfg.recent_paths,
+            shell_status_msg: None,
+            anim_key: None,
+            anim_frame_idx: 0,
+            anim_last_step: std::time::Instant::now(),
+            anim_texture: None,
+        };
+
+        crate::color_mgmt::set_icc_enabled(app.enable_icc_color_mgmt);
+        app.dir_tree.set_hidden_dirs(&app.hidden_dirs);
+        let (cd_tx, cd_rx) = crossbeam_channel::unbounded();
+        app.cloud_done_tx = cd_tx;
+        app.cloud_done_rx = cd_rx;
+        match launch {
+            LaunchMode::Empty | LaunchMode::QuickLookDaemon => {
+                app.window_kind = WindowKind::Main;
+                if let Ok(db) = LibraryDb::open() {
+                    app.timeline_records = db.query_timeline(1_000_000);
+                }
+                match app.startup_screen {
+                    StartupScreen::Home => {
+                        app.library_tab = LibraryTab::Timeline;
+                        app.force_home = true;
+                    }
+                    StartupScreen::Library => {
+                        app.force_home = false;
+                        if app.last_view == LastView::Folders {
+                            app.library_tab = LibraryTab::Folders;
+                            app.ensure_folder_loaded();
+                        } else {
+                            app.library_tab = LibraryTab::Timeline;
+                        }
+                    }
+                    StartupScreen::Remember => match app.last_view {
+                        LastView::Home => {
+                            app.library_tab = LibraryTab::Timeline;
+                            app.force_home = true;
+                        }
+                        LastView::Timeline => {
+                            app.library_tab = LibraryTab::Timeline;
+                            app.force_home = false;
+                        }
+                        LastView::Folders => {
+                            app.library_tab = LibraryTab::Folders;
+                            app.force_home = false;
+                            app.ensure_folder_loaded();
+                        }
+                    },
+                }
+            }
+            LaunchMode::File(path) => {
+                app.window_kind = WindowKind::StandaloneViewer;
+                app.open_file(path);
+            }
+            LaunchMode::Dir { path, recursive } => {
+                app.window_kind = WindowKind::Main;
+                app.library_tab = LibraryTab::Folders;
+                app.folder_capped = true;
+                let rec = recursive || app.recursive_default;
+                app.open_dir_with_cap(path, rec, true);
+            }
+        }
+
+        app
+    }
+
+    fn save_config(&self) {
+        AppConfig {
+            filmstrip_dock: self.filmstrip_dock,
+            recursive_default: self.recursive_default,
+            gallery_layout: self.gallery_layout,
+            sort_by: self.sort_by,
+            thumb_size: self.thumb_size,
+            show_dir_tree: self.show_dir_tree,
+            has_scanned_once: self.has_scanned_once,
+            filter_small_images: self.filter_small_images,
+            min_image_edge: self.min_image_edge,
+            min_image_kb: self.min_image_kb,
+            filter_corrupt_images: self.filter_corrupt_images,
+            avoid_network_and_cloud: self.avoid_network_and_cloud,
+            custom_excluded_dirs: self.custom_excluded_dirs.clone(),
+            wheel_switch_image: self.wheel_switch_image,
+            enable_icc_color_mgmt: self.enable_icc_color_mgmt,
+            startup_screen: self.startup_screen,
+            last_view: self.last_view,
+            hidden_dirs: self.hidden_dirs.clone(),
+            theme_mode: self.theme_mode,
+            custom_accent: self.custom_accent,
+            last_dir: self.last_dir.clone(),
+            recent_paths: self.recent_paths.clone(),
+        }
+        .save();
+    }
+
+    fn record_recent(&mut self, path: &Path) {
+        let p = path.to_path_buf();
+        self.recent_paths.retain(|x| x != &p);
+        self.recent_paths.insert(0, p);
+        self.recent_paths.truncate(10);
+        self.save_config();
+    }
+
+    fn scan_options(&self) -> device_scanner::ScanOptions {
+        device_scanner::ScanOptions {
+            filter_small_images: self.filter_small_images,
+            min_image_bytes: self.min_image_kb * 1024,
+            min_image_edge: self.min_image_edge,
+            filter_corrupt_images: self.filter_corrupt_images,
+            avoid_network_and_cloud: self.avoid_network_and_cloud,
+            custom_excluded_dirs: self.custom_excluded_dirs.clone(),
+        }
+    }
+
+    fn sync_timeline_embedded_viewer(&mut self) {
+        let q = self.search_query.to_ascii_lowercase();
+        let list: Vec<PathBuf> = self
+            .timeline_records
+            .iter()
+            .filter(|r| {
+                self.time_tree.matches(r.taken_ts)
+                    && (q.is_empty()
+                        || r.path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&q)))
+            })
+            .map(|r| r.path.clone())
+            .collect();
+        self.files = list;
+        self.current_index = 0;
+        self.current_page = 0;
+        self.edit_session = None;
+        self.viewer.reset_view();
+        self.scroll_filmstrip_to_active = true;
+        if let Some(first) = self.files.first().cloned() {
+            self.selected_timeline_path = Some(first);
+            self.cache.prefetch_window(&self.files, 0, 0);
+        } else {
+            self.selected_timeline_path = None;
+        }
+    }
+
+    fn request_full_scan(&mut self) {
+        if !self.has_scanned_once {
+            self.show_scan_prompt = true;
+            return;
+        }
+        let opts = self.scan_options();
+        self.library_tab = LibraryTab::Timeline;
+        self.device_scanner.start_full_scan(opts.clone());
+        for drive in crate::win_shell::list_fixed_drives() {
+            device_scanner::start_watcher(drive, opts.clone());
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        let dir = path.parent().map(PathBuf::from);
+        let mut files = dir
+            .as_deref()
+            .map(|d| scanner::scan_directory(d, false))
+            .unwrap_or_default();
+
+        let idx = if let Some(pos) = files.iter().position(|p| p == &path) {
+            pos
+        } else {
+            files.insert(0, path);
+            0
+        };
+
+        self.current_dir = dir.clone();
+        if let Some(ref d) = dir {
+            self.dir_tree.set_root(d.clone());
+        }
+        self.recursive_active = false;
+        self.record_recent(&files[idx].clone());
+        if let Some(d) = dir {
+            self.last_dir = Some(d);
+            self.save_config();
+        }
+
+        self.files = files;
+        self.current_index = idx;
+        self.current_page = 0;
+        self.viewer.reset_view();
+        self.edit_session = None;
+        self.scroll_filmstrip_to_active = true;
+        self.thumb_textures.clear();
+        self.cache.prefetch_window(&self.files, self.current_index, 0);
+    }
+
+    fn open_dir(&mut self, path: PathBuf, recursive: bool) {
+        self.open_dir_with_cap(path, recursive, self.folder_capped);
+    }
+
+    fn open_dir_with_cap(&mut self, path: PathBuf, recursive: bool, capped: bool) {
+        self.folder_capped = capped;
+        if capped {
+            self.dir_tree.set_root(path.clone());
+        } else {
+            self.dir_tree.set_uncapped(&path);
+        }
+        self.files = scanner::scan_directory(&path, recursive);
+        scanner::sort_files(&mut self.files, self.sort_by);
+        self.current_dir = Some(path.clone());
+        self.recursive_active = recursive;
+        self.last_dir = Some(path.clone());
+        self.record_recent(&path);
+
+        self.embedded_viewer = false;
+        self.edit_session = None;
+        self.current_index = 0;
+        self.current_page = 0;
+        self.viewer.reset_view();
+        self.scroll_filmstrip_to_active = true;
+        self.thumb_textures.clear();
+        if !self.files.is_empty() {
+            self.cache.prefetch_window(&self.files, 0, 0);
+        }
+    }
+
+    fn select_dir_in_tree(&mut self, path: PathBuf) {
+        self.files = scanner::scan_directory(&path, self.recursive_active);
+        scanner::sort_files(&mut self.files, self.sort_by);
+        self.current_dir = Some(path);
+        self.embedded_viewer = false;
+        self.edit_session = None;
+        self.current_index = 0;
+        self.current_page = 0;
+        self.viewer.reset_view();
+        self.scroll_filmstrip_to_active = true;
+        self.thumb_textures.clear();
+        if !self.files.is_empty() {
+            self.cache.prefetch_window(&self.files, 0, 0);
+        }
+    }
+
+    fn pick_file_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("图片文件", scanner::SUPPORTED_EXTENSIONS)
+            .pick_file()
+        {
+            self.record_recent(&path);
+            spawn_new_viewer_window(&path);
+        }
+    }
+
+    fn pick_folder_dialog(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.open_dir_with_cap(dir, self.recursive_default, false);
+        }
+    }
+
+    /// 从时间线切至文件夹视图时，若尚未打开文件夹则自动定位到图库中图片最多的目录
+    fn ensure_folder_loaded(&mut self) {
+        if self.current_dir.is_some() {
+            return;
+        }
+        if let Some(d) = self.last_dir.clone() {
+            if d.is_dir() {
+                self.open_dir_with_cap(d, self.recursive_default, false);
+                return;
+            }
+        }
+        let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+        for rec in &self.timeline_records {
+            if rec.dir.is_dir() {
+                *counts.entry(rec.dir.clone()).or_insert(0) += 1;
+            }
+        }
+        if let Some((best_dir, _)) = counts.into_iter().max_by_key(|(_, c)| *c) {
+            self.open_dir_with_cap(best_dir, self.recursive_default, false);
+        }
+    }
+
+    fn go_to(&mut self, index: usize) {
+        if self.files.is_empty() {
+            return;
+        }
+        let next = index.min(self.files.len() - 1);
+        if next != self.current_index {
+            self.current_index = next;
+            self.current_page = 0;
+            self.edit_session = None;
+            self.viewer.reset_view();
+            self.scroll_filmstrip_to_active = true;
+            self.cache
+                .prefetch_window(&self.files, self.current_index, 0);
+        }
+    }
+
+    fn toggle_edit_mode(&mut self, ctx: &egui::Context) {
+        if self.edit_session.is_some() {
+            self.edit_session = None;
+            return;
+        }
+        let Some(path) = self.files.get(self.current_index).cloned() else {
+            return;
+        };
+        if let Some(img) = self.cache.get_full(&path, self.current_page) {
+            self.viewer.rotate_steps = 0;
+            self.viewer.flip_h = false;
+            self.viewer.flip_v = false;
+            self.viewer.reset_view();
+            self.edit_session = Some(editor::EditSession::new(
+                ctx,
+                path,
+                img.width,
+                img.height,
+                img.rgba.clone(),
+            ));
+        }
+    }
+
+    fn step_image(&mut self, delta: isize) {
+        if self.files.is_empty() {
+            return;
+        }
+        let len = self.files.len() as isize;
+        let target = (self.current_index as isize + delta).rem_euclid(len) as usize;
+        self.go_to(target);
+    }
+
+    fn is_viewing_image(&self) -> bool {
+        self.window_kind == WindowKind::StandaloneViewer || self.embedded_viewer
+    }
+
+    fn toggle_borderless(&mut self) {
+        if self.window_kind == WindowKind::StandaloneViewer {
+            self.borderless = !self.borderless;
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn toggle_always_on_top(&mut self, ctx: &egui::Context) {
+        self.always_on_top = !self.always_on_top;
+        let level = if self.always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+    }
+
+    fn handle_window_resize(&self, ctx: &egui::Context) {
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if self.fullscreen || is_max {
+            return;
+        }
+
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let rect = ctx.screen_rect();
+        let margin = 6.0_f32;
+        let left = pos.x - rect.left() <= margin;
+        let right = rect.right() - pos.x <= margin;
+        let top = pos.y - rect.top() <= margin;
+        let bottom = rect.bottom() - pos.y <= margin;
+
+        // 避开右上角窗口控制按钮区域，防止点击最小化/最大化/关闭误触发缩放
+        if top && pos.x > rect.right() - 240.0 {
+            return;
+        }
+
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+            (_, true, true, _) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+            (true, _, _, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+            (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+            (true, _, _, _) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+            (_, true, _, _) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+            (_, _, true, _) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
+            (_, _, _, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+            }
+        }
+    }
+
+    fn copy_image_file_to_clipboard(&self, path: &Path) {
+        if let Some(img) = self.cache.get_full(path, 0) {
+            let _ = crate::win_shell::copy_image_to_clipboard(img.width, img.height, &img.rgba);
+            return;
+        }
+        let owned = path.to_path_buf();
+        std::thread::spawn(move || {
+            if let Ok(decoded) = crate::image_loader::load_image(&owned, 0) {
+                let _ = crate::win_shell::copy_image_to_clipboard(
+                    decoded.width,
+                    decoded.height,
+                    &decoded.rgba,
+                );
+            }
+        });
+    }
+
+    fn delete_image(&mut self, path: &Path) {
+        if crate::win_shell::delete_to_recycle_bin(path).is_ok() {
+            if let Ok(db) = LibraryDb::open() {
+                db.remove_path(path);
+            }
+            self.timeline_records.retain(|r| r.path != path);
+            if let Some(pos) = self.files.iter().position(|p| p == path) {
+                self.files.remove(pos);
+                if self.files.is_empty() {
+                    self.current_index = 0;
+                    self.embedded_viewer = false;
+                } else {
+                    self.current_index = pos.min(self.files.len() - 1);
+                    self.cache
+                        .prefetch_window(&self.files, self.current_index, 0);
+                }
+            }
+            self.thumb_textures.remove(path);
+            self.full_textures.retain(|k, _| k.path != path);
+        }
+    }
+
+    fn delete_selected_images(&mut self) {
+        let targets: Vec<PathBuf> = self.selected_paths.drain().collect();
+        self.selection_anchor = None;
+        for p in targets {
+            self.delete_image(&p);
+        }
+    }
+
+    fn apply_gallery_selection(
+        &mut self,
+        ordered: &[PathBuf],
+        clicked: PathBuf,
+        ctrl: bool,
+        shift: bool,
+    ) {
+        if shift {
+            if let Some(ref anchor) = self.selection_anchor {
+                if let (Some(a), Some(b)) = (
+                    ordered.iter().position(|p| p == anchor),
+                    ordered.iter().position(|p| p == &clicked),
+                ) {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    if !ctrl {
+                        self.selected_paths.clear();
+                    }
+                    for p in &ordered[lo..=hi] {
+                        self.selected_paths.insert(p.clone());
+                    }
+                    return;
+                }
+            }
+        }
+        if ctrl {
+            if !self.selected_paths.remove(&clicked) {
+                self.selected_paths.insert(clicked.clone());
+            }
+            self.selection_anchor = Some(clicked);
+        } else {
+            self.selected_paths.clear();
+            self.selected_paths.insert(clicked.clone());
+            self.selection_anchor = Some(clicked);
+        }
+    }
+
+    fn spawn_cloud_download(&mut self, path: &Path) {
+        let owned = path.to_path_buf();
+        if self.downloading_files.contains_key(&owned) {
+            return;
+        }
+        self.downloading_files.insert(owned.clone(), 0.05);
+        let tx = self.cloud_done_tx.clone();
+        std::thread::spawn(move || {
+            let p_tx = tx.clone();
+            let p_path = owned.clone();
+            let res = crate::win_shell::hydrate_cloud_file_with_progress(&owned, |prog| {
+                let _ = p_tx.send(CloudEvent::FileProgress(p_path.clone(), prog));
+            });
+            if res.is_ok() {
+                let _ = tx.send(CloudEvent::FileDone(owned));
+            } else {
+                let _ = tx.send(CloudEvent::FileDone(owned));
+            }
+        });
+    }
+
+    fn spawn_cloud_dir_download(&mut self, dir: PathBuf) {
+        if !self.downloading_dirs.insert(dir.clone()) {
+            return;
+        }
+        let tx = self.cloud_done_tx.clone();
+        std::thread::spawn(move || {
+            let files: Vec<PathBuf> = crate::scanner::scan_directory(&dir, false)
+                .into_iter()
+                .filter(|p| crate::win_shell::is_cloud_placeholder(p))
+                .collect();
+            for p in files {
+                let p_tx = tx.clone();
+                let p_clone = p.clone();
+                let _ = p_tx.send(CloudEvent::FileProgress(p_clone.clone(), 0.05));
+                let _ = crate::win_shell::hydrate_cloud_file_with_progress(&p, |prog| {
+                    let _ = p_tx.send(CloudEvent::FileProgress(p_clone.clone(), prog));
+                });
+                let _ = tx.send(CloudEvent::FileDone(p));
+            }
+            let _ = tx.send(CloudEvent::DirDone(dir));
+        });
+    }
+
+    fn handle_canvas_action(
+        &mut self,
+        ctx: &egui::Context,
+        ca: viewer::CanvasAction,
+        active_path: Option<&PathBuf>,
+    ) {
+        if ca.wheel_step != 0 {
+            self.step_image(ca.wheel_step);
+        }
+        if let Some(p) = active_path {
+            if ca.open_new_window {
+                spawn_new_viewer_window(p);
+            }
+            if ca.copy_path {
+                ctx.copy_text(p.to_string_lossy().into_owned());
+            }
+            if ca.copy_image {
+                if let Some(img) = self.cache.get_full(p, self.current_page) {
+                    let _ = crate::win_shell::copy_image_to_clipboard(
+                        img.width,
+                        img.height,
+                        &img.rgba,
+                    );
+                }
+            }
+            if ca.reveal_in_explorer {
+                crate::win_shell::reveal_in_explorer(p);
+            }
+            if ca.download_cloud {
+                self.spawn_cloud_download(p);
+            }
+            if ca.set_wallpaper {
+                let _ = crate::win_shell::set_as_wallpaper(p);
+            }
+            if ca.delete_to_recycle_bin {
+                let owned = p.clone();
+                self.delete_image(&owned);
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // 搜索框等文本输入获得焦点时，拦截所有全局快捷键（防止输入字母触发热键/丢失焦点/回车误开图）
+        if ctx.wants_keyboard_input() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                self.search_query.clear();
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("rupic_search_box")));
+            }
+            return;
+        }
+
+        if self.edit_session.is_some() {
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Z)) {
+                if let Some(ref mut s) = self.edit_session {
+                    s.undo(ctx);
+                }
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Y)) {
+                if let Some(ref mut s) = self.edit_session {
+                    s.redo(ctx);
+                }
+            }
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                let clear_tool = self
+                    .edit_session
+                    .as_ref()
+                    .is_some_and(|s| s.tool != editor::EditTool::None);
+                if clear_tool {
+                    if let Some(ref mut s) = self.edit_session {
+                        s.clear_draft();
+                        s.tool = editor::EditTool::None;
+                    }
+                } else {
+                    self.edit_session = None;
+                }
+            }
+            return;
+        }
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Comma)) {
+            self.show_settings = !self.show_settings;
+        }
+        if ctx.input(|i| i.key_pressed(Key::F) || i.key_pressed(Key::F11)) {
+            self.toggle_fullscreen(ctx);
+        }
+        if self.window_kind == WindowKind::Main && ctx.input(|i| i.key_pressed(Key::P)) {
+            self.toggle_always_on_top(ctx);
+        }
+        if self.is_viewing_image() && ctx.input(|i| i.key_pressed(Key::I)) {
+            self.show_info = !self.show_info;
+            if self.show_info {
+                self.info_just_opened = true;
+            }
+        }
+
+        if self.window_kind == WindowKind::Main && !self.force_home && !self.is_viewing_image() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::F)) {
+                self.focus_search = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::A)) {
+                let q = self.search_query.to_ascii_lowercase();
+                self.selected_paths.clear();
+                if self.library_tab == LibraryTab::Timeline {
+                    for rec in &self.timeline_records {
+                        if self.time_tree.matches(rec.taken_ts)
+                            && (q.is_empty()
+                                || rec
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q)))
+                        {
+                            self.selected_paths.insert(rec.path.clone());
+                        }
+                    }
+                } else {
+                    for p in &self.files {
+                        if q.is_empty()
+                            || p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                        {
+                            self.selected_paths.insert(p.clone());
+                        }
+                    }
+                }
+            }
+            if !self.selected_paths.is_empty() && ctx.input(|i| i.key_pressed(Key::Delete)) {
+                self.delete_selected_images();
+            }
+        }
+
+        if self.window_kind == WindowKind::Main && !self.force_home && self.show_dir_tree {
+            let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
+            let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+            let step = if up {
+                Some(-1)
+            } else if down {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(delta) = step {
+                match self.library_tab {
+                    LibraryTab::Folders => {
+                        let cur = self.current_dir.clone();
+                        if let Some(next_dir) = self.dir_tree.step_selection(cur.as_ref(), delta) {
+                            self.select_dir_in_tree(next_dir);
+                        }
+                    }
+                    LibraryTab::Timeline => {
+                        if self.time_tree.step_selection(delta) && self.embedded_viewer {
+                            self.sync_timeline_embedded_viewer();
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.is_viewing_image() {
+            if ctx.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown)) {
+                self.step_image(1);
+            }
+            if ctx.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)) {
+                self.step_image(-1);
+            }
+            if ctx.input(|i| i.key_pressed(Key::T)) {
+                self.show_filmstrip = !self.show_filmstrip;
+            }
+            if self.window_kind == WindowKind::StandaloneViewer
+                && ctx.input(|i| i.key_pressed(Key::B))
+            {
+                self.toggle_borderless();
+            }
+            if ctx.input(|i| i.key_pressed(Key::R)) {
+                if ctx.input(|i| i.modifiers.shift) {
+                    self.viewer.rotate_ccw();
+                } else {
+                    self.viewer.rotate_cw();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(Key::H)) {
+                self.viewer.flip_h = !self.viewer.flip_h;
+            }
+            if ctx.input(|i| i.key_pressed(Key::V)) {
+                self.viewer.flip_v = !self.viewer.flip_v;
+            }
+            if ctx.input(|i| i.key_pressed(Key::C)) {
+                self.show_checkerboard = !self.show_checkerboard;
+            }
+            if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                if let Some(p) = self.files.get(self.current_index).cloned() {
+                    self.delete_image(&p);
+                }
+            }
+            if ctx.input(|i| i.key_pressed(Key::Num0)) {
+                self.viewer.reset_view();
+            }
+            if ctx.input(|i| i.key_pressed(Key::Num1)) {
+                self.viewer.set_actual_size();
+            }
+            if ctx.input(|i| i.key_pressed(Key::OpenBracket)) && self.current_page > 0 {
+                self.current_page -= 1;
+                if let Some(p) = self.files.get(self.current_index) {
+                    self.cache
+                        .request_full_with_priority(p, self.current_page, true);
+                }
+            }
+            if ctx.input(|i| i.key_pressed(Key::CloseBracket)) {
+                if let Some(p) = self.files.get(self.current_index) {
+                    if let Some(img) = self.cache.get_full(p, self.current_page) {
+                        if self.current_page + 1 < img.page_count {
+                            self.current_page += 1;
+                            self.cache
+                                .request_full_with_priority(p, self.current_page, true);
+                        }
+                    }
+                }
+            }
+            if self.embedded_viewer && ctx.input(|i| i.key_pressed(Key::Backspace)) {
+                self.embedded_viewer = false;
+            }
+        } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            let has_visible = if !self.search_query.is_empty() {
+                let q = self.search_query.to_ascii_lowercase();
+                if self.library_tab == LibraryTab::Timeline {
+                    self.timeline_records.iter().any(|r| {
+                        (self.search_scope == SearchScope::WholeLibrary
+                            || self.time_tree.matches(r.taken_ts))
+                            && r.path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                    })
+                } else if self.search_scope == SearchScope::WholeLibrary {
+                    self.timeline_records.iter().any(|r| {
+                        r.path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                    })
+                } else {
+                    self.files.iter().any(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                    })
+                }
+            } else {
+                !self.files.is_empty()
+            };
+            if has_visible && !self.files.is_empty() {
+                self.embedded_viewer = true;
+                self.viewer.reset_view();
+                self.cache
+                    .prefetch_window(&self.files, self.current_index, self.current_page);
+            }
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.show_settings {
+                self.show_settings = false;
+            } else if self.embedded_viewer {
+                self.embedded_viewer = false;
+            } else if self.fullscreen {
+                self.toggle_fullscreen(ctx);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first) = dropped.into_iter().next() {
+            if first.is_dir() {
+                self.window_kind = WindowKind::Main;
+                self.open_dir(first, self.recursive_default);
+            } else if first.is_file() {
+                if self.window_kind == WindowKind::StandaloneViewer {
+                    self.open_file(first);
+                } else {
+                    self.record_recent(&first);
+                    spawn_new_viewer_window(&first);
+                }
+            }
+        }
+    }
+
+    fn ensure_active_texture(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(ImageKey, egui::TextureHandle)> {
+        let path = self.files.get(self.current_index)?.clone();
+        let key = ImageKey {
+            path: path.clone(),
+            page: self.current_page,
+        };
+        let img = self.cache.get_full(&path, self.current_page)?;
+        // 动图 GIF/WebP 多帧播放支持
+        if img.frames.len() > 1 {
+            if self.anim_key.as_ref() != Some(&key) {
+                self.anim_key = Some(key.clone());
+                self.anim_frame_idx = 0;
+                self.anim_last_step = std::time::Instant::now();
+                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.frames[0].0,
+                );
+                self.anim_texture = Some(ctx.load_texture(
+                    format!("anim:{}:{}", path.display(), self.current_page),
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            let delay_ms = img.frames[self.anim_frame_idx].1;
+            let elapsed = self.anim_last_step.elapsed().as_millis() as u64;
+            if elapsed >= delay_ms as u64 {
+                self.anim_frame_idx = (self.anim_frame_idx + 1) % img.frames.len();
+                self.anim_last_step = std::time::Instant::now();
+                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.frames[self.anim_frame_idx].0,
+                );
+                if let Some(ref mut tex) = self.anim_texture {
+                    tex.set(ci, egui::TextureOptions::LINEAR);
+                }
+            }
+            let next_delay = img.frames[self.anim_frame_idx].1 as u64;
+            ctx.request_repaint_after(std::time::Duration::from_millis(next_delay.max(16)));
+            if let Some(ref tex) = self.anim_texture {
+                return Some((key, tex.clone()));
+            }
+        }
+
+        if let Some(tex) = self.full_textures.get(&key) {
+            return Some((key, tex.clone()));
+        }
+
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+            [img.width as usize, img.height as usize],
+            &img.rgba,
+        );
+        let tex = ctx.load_texture(
+            format!("full:{}:{}", path.display(), self.current_page),
+            color_img,
+            egui::TextureOptions::LINEAR,
+        );
+
+        if self.full_textures.len() >= 12 {
+            if let Some(evict_key) = self.full_textures.keys().find(|k| *k != &key).cloned() {
+                self.full_textures.remove(&evict_key);
+            }
+        }
+        self.full_textures.insert(key.clone(), tex.clone());
+        Some((key, tex))
+    }
+
+    fn preupload_neighbor_texture(&mut self, ctx: &egui::Context) {
+        if self.files.is_empty() {
+            return;
+        }
+        let len = self.files.len() as isize;
+        for off in [1isize, -1] {
+            let idx = self.current_index as isize + off;
+            if idx < 0 || idx >= len {
+                continue;
+            }
+            let path = &self.files[idx as usize];
+            let key = ImageKey {
+                path: path.clone(),
+                page: 0,
+            };
+            if self.full_textures.contains_key(&key) {
+                continue;
+            }
+            if let Some(img) = self.cache.get_full(path, 0) {
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.rgba,
+                );
+                let tex = ctx.load_texture(
+                    format!("full:{}:0", path.display()),
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                if self.full_textures.len() >= 12 {
+                    let active_path = self.files.get(self.current_index);
+                    if let Some(evict_key) = self
+                        .full_textures
+                        .keys()
+                        .find(|k| Some(&k.path) != active_path && *k != &key)
+                        .cloned()
+                    {
+                        self.full_textures.remove(&evict_key);
+                    }
+                }
+                self.full_textures.insert(key, tex);
+                break;
+            }
+        }
+    }
+
+    /// 顶部标题栏：
+    /// - 主界面窗口右上角仅 2 图标：[打开] [置顶]
+    /// - 独立看图窗口右上角仅 2 图标：[编辑] [信息]
+    fn show_header_bar(&mut self, parent_ui: &mut egui::Ui, ctx: &egui::Context) {
+        let frame = egui::Frame::new()
+            .fill(theme::bg_surface())
+            .inner_margin(Margin::symmetric(14, 9));
+
+        egui::TopBottomPanel::top("rupic_header_bar")
+            .frame(frame)
+            .show_inside(parent_ui, |ui| {
+                let bar_rect = ui.max_rect();
+                let drag_rect = egui::Rect::from_min_max(
+                    bar_rect.min,
+                    egui::pos2((bar_rect.right() - 240.0).max(bar_rect.left()), bar_rect.bottom()),
+                );
+                let drag = ui.interact(
+                    drag_rect,
+                    egui::Id::new("header_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag.double_clicked() {
+                    if let Some(hwnd) = self.hwnd {
+                        crate::win_shell::toggle_maximize_window(hwnd);
+                    } else {
+                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
+                } else if drag.dragged_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
+                    icons::paint_rupic_logo(ui.painter(), icon_rect);
+
+                    ui.add_space(4.0);
+
+                    if self.is_viewing_image() {
+                        if let Some(path) = self.files.get(self.current_index) {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("未命名");
+                            let meta_line = if let Some(d) =
+                                self.cache.get_full(path, self.current_page)
+                            {
+                                let mut parts = vec![
+                                    d.format_name.clone(),
+                                    theme::format_bytes(d.file_size),
+                                    format!("{} × {}", d.width, d.height),
+                                ];
+                                if let Some(ref dt) = d.modified_display {
+                                    parts.push(dt.clone());
+                                }
+                                if d.page_count > 1 {
+                                    parts.push(format!(
+                                        "第 {}/{} 页",
+                                        d.current_page + 1,
+                                        d.page_count
+                                    ));
+                                }
+                                parts.join(" · ")
+                            } else {
+                                let size = std::fs::metadata(path)
+                                    .map(|m| theme::format_bytes(m.len()))
+                                    .unwrap_or_default();
+                                if size.is_empty() {
+                                    "正在读取...".to_owned()
+                                } else {
+                                    format!("{size} · 正在载入...")
+                                }
+                            };
+
+                            let max_meta_w = (ui.available_width() - 220.0).max(80.0);
+                            ui.allocate_ui(Vec2::new(max_meta_w, 32.0), |ui| {
+                                ui.set_max_width(max_meta_w);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(name)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(theme::text_primary()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_tip(name);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(meta_line)
+                                                .size(11.0)
+                                                .color(theme::text_muted()),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                        }
+                    } else if self.window_kind == WindowKind::Main && !self.force_home {
+                        ui.label(
+                            egui::RichText::new("图库")
+                                .size(15.0)
+                                .strong()
+                                .color(theme::text_primary()),
+                        );
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                            ui.label(
+                                egui::RichText::new("RuPic")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            );
+                            ui.label(
+                                egui::RichText::new("极速原生看图器")
+                                    .size(11.0)
+                                    .color(theme::text_muted()),
+                            );
+                        });
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+
+                        if icons::win_close_button(ui).on_hover_tip("关闭 (Esc)").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        let is_max = self
+                            .hwnd
+                            .map(crate::win_shell::is_window_maximized)
+                            .unwrap_or_else(|| ctx.input(|i| i.viewport().maximized.unwrap_or(false)));
+                        if icons::win_max_button(ui, is_max)
+                            .on_hover_tip(if is_max { "向下还原" } else { "最大化" })
+                            .clicked()
+                        {
+                            if let Some(hwnd) = self.hwnd {
+                                crate::win_shell::toggle_maximize_window(hwnd);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                                if is_max {
+                                    if let Some(sz) = self.last_normal_size {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
+                                    }
+                                }
+                            }
+                        }
+                        if icons::win_min_button(ui).on_hover_tip("最小化").clicked() {
+                            if let Some(hwnd) = self.hwnd {
+                                crate::win_shell::minimize_window(hwnd);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        let (sep_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(sep_rect, CornerRadius::ZERO, theme::border_subtle());
+                        ui.add_space(6.0);
+
+                        match self.window_kind {
+                            WindowKind::Main => {
+                                // 主界面窗口：三个竖点（菜单：设置 / 扫描）、置顶、打开
+                                let more_resp = icons::more_menu_button(ui, self.show_settings)
+                                    .on_hover_tip("更多");
+                                let more_popup = ui.make_persistent_id("rupic_more_popup");
+                                if more_resp.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(more_popup));
+                                }
+                                egui::popup_below_widget(
+                                    ui,
+                                    more_popup,
+                                    &more_resp,
+                                    egui::PopupCloseBehavior::CloseOnClick,
+                                    |ui| {
+                                        ui.set_min_width(136.0);
+                                        if ui.button("回到 RuPic 主界面").clicked() {
+                                            self.recent_paths = AppConfig::load().recent_paths;
+                                            self.force_home = true;
+                                            self.embedded_viewer = false;
+                                            self.last_view = LastView::Home;
+                                            self.save_config();
+                                        }
+                                        if ui.button("设置").clicked() {
+                                            self.show_settings = true;
+                                        }
+                                        let scanning = self
+                                            .device_scanner
+                                            .is_running
+                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                        if scanning {
+                                            let paused = self
+                                                .device_scanner
+                                                .is_paused
+                                                .load(std::sync::atomic::Ordering::Relaxed);
+                                            let label =
+                                                if paused { "继续扫描" } else { "暂停扫描" };
+                                            if ui.button(label).clicked() {
+                                                self.device_scanner.toggle_pause();
+                                            }
+                                        } else if ui.button("扫描图库").clicked() {
+                                            self.request_full_scan();
+                                        }
+                                    },
+                                );
+                                if icons::pin_button(ui, ctx, self.always_on_top)
+                                    .on_hover_tip(if self.always_on_top {
+                                        "取消置顶 (P)"
+                                    } else {
+                                        "窗口置顶 (P)"
+                                    })
+                                    .clicked()
+                                {
+                                    self.toggle_always_on_top(ctx);
+                                }
+                            }
+                            WindowKind::StandaloneViewer => {
+                                // 独立看图窗口：仅「信息」与「编辑」两个图标
+                                if icons::info_button(ui, self.show_info)
+                                    .on_hover_tip("图片信息 (I)")
+                                    .clicked()
+                                {
+                                    self.show_info = !self.show_info;
+                                    if self.show_info {
+                                        self.info_just_opened = true;
+                                    }
+                                }
+                                if icons::edit_button(ui, self.edit_session.is_some())
+                                    .on_hover_tip("编辑图片")
+                                    .clicked()
+                                {
+                                    self.toggle_edit_mode(ctx);
+                                }
+                            }
+                        }
+                    });
+                });
+
+                let r = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(r.left() - 14.0, r.bottom() + 9.0),
+                        egui::pos2(r.right() + 14.0, r.bottom() + 9.0),
+                    ],
+                    Stroke::new(1.0_f32, theme::border_subtle()),
+                );
+            });
+    }
+
+    fn show_bottom_bar(&mut self, parent_ui: &mut egui::Ui) {
+        let frame = egui::Frame::new()
+            .fill(theme::bg_surface())
+            .inner_margin(Margin::symmetric(14, 6));
+
+        egui::TopBottomPanel::bottom("rupic_bottom_bar")
+            .frame(frame)
+            .show_inside(parent_ui, |ui| {
+                let full_rect = ui.available_rect_before_wrap();
+                let bar_height = 22.0_f32;
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(full_rect.width(), bar_height),
+                    Sense::hover(),
+                );
+
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() - 14.0, rect.top() - 6.0),
+                        egui::pos2(rect.right() + 14.0, rect.top() - 6.0),
+                    ],
+                    Stroke::new(1.0_f32, theme::border_subtle()),
+                );
+
+                // 主界面未打开任何文件/目录时，底栏不显示任何操作提示
+                if self.window_kind == WindowKind::Main
+                    && self.current_dir.is_none()
+                    && self.files.is_empty()
+                {
+                    return;
+                }
+
+                if self.window_kind == WindowKind::Main && !self.embedded_viewer {
+                    if self.force_home {
+                        return;
+                    }
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                            theme::keycap(ui, "↑");
+                            theme::keycap(ui, "↓");
+                            ui.label(
+                                egui::RichText::new("切换侧栏项")
+                                    .size(11.0)
+                                    .color(theme::text_muted()),
+                            );
+                            ui.add_space(4.0);
+                            let (sep_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                sep_rect,
+                                CornerRadius::ZERO,
+                                theme::border_subtle(),
+                            );
+                            ui.add_space(4.0);
+                            theme::keycap(ui, "双击");
+                            ui.label(
+                                egui::RichText::new("看图")
+                                    .size(11.0)
+                                    .color(theme::text_muted()),
+                            );
+                            ui.add_space(6.0);
+                            theme::keycap(ui, "Ctrl+滚轮");
+                            ui.label(
+                                egui::RichText::new("缩放网格")
+                                    .size(11.0)
+                                    .color(theme::text_muted()),
+                            );
+                        },
+                    );
+                    // 中央显示当前选中的图片路径/名称
+                    let sel_name = if self.library_tab == LibraryTab::Timeline {
+                        self.selected_timeline_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                    } else {
+                        self.files
+                            .get(self.current_index)
+                            .map(|p| p.display().to_string())
+                    };
+                    if let Some(name) = sel_name {
+                        let center_rect = egui::Rect::from_center_size(
+                            rect.center(),
+                            Vec2::new((rect.width() - 420.0).max(60.0), bar_height),
+                        );
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .max_rect(center_rect)
+                                .layout(egui::Layout::centered_and_justified(
+                                    egui::Direction::LeftToRight,
+                                )),
+                            |ui| {
+                                ui.set_clip_rect(center_rect);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(name)
+                                            .size(11.0)
+                                            .color(theme::text_muted()),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    }
+                    let count = if self.library_tab == LibraryTab::Timeline {
+                        self.timeline_records.len()
+                    } else {
+                        self.files.len()
+                    };
+                    let label = if self.selected_paths.len() > 1 {
+                        format!("已选 {} / 共 {count} 张", self.selected_paths.len())
+                    } else {
+                        format!("共 {count} 张")
+                    };
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .size(11.5)
+                                    .color(theme::text_muted()),
+                            );
+                        },
+                    );
+                    return;
+                }
+
+                // 左组：滚轮缩放图片 + T 缩略图 + （独立看图窗口时）B 无边框
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                        theme::keycap(
+                            ui,
+                            if self.wheel_switch_image {
+                                "Ctrl+滚轮"
+                            } else {
+                                "滚轮"
+                            },
+                        );
+                        ui.label(
+                            egui::RichText::new("缩放图片")
+                                .size(11.0)
+                                .color(theme::text_muted()),
+                        );
+
+                        if self.window_kind == WindowKind::StandaloneViewer {
+                            ui.add_space(10.0);
+                            let borderless_resp = ui
+                                .horizontal(|ui| {
+                                    theme::keycap(ui, "B");
+                                    ui.label(
+                                        egui::RichText::new("无边框")
+                                            .size(11.0)
+                                            .color(if self.borderless {
+                                                theme::accent()
+                                            } else {
+                                                theme::text_muted()
+                                            }),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if borderless_resp.clicked() {
+                                self.toggle_borderless();
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        let thumb_resp = ui
+                            .horizontal(|ui| {
+                                theme::keycap(ui, "T");
+                                ui.label(
+                                    egui::RichText::new("缩略图")
+                                        .size(11.0)
+                                        .color(if self.show_filmstrip {
+                                            theme::accent()
+                                        } else {
+                                            theme::text_muted()
+                                        }),
+                                );
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if thumb_resp.clicked() {
+                            self.show_filmstrip = !self.show_filmstrip;
+                        }
+                    },
+                );
+
+                // 中组：完美对称居中「上一张 [←] [→] 下一张」
+                let cx = rect.center().x;
+                let left_half = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2((cx - 3.0).max(rect.left()), rect.bottom()),
+                );
+                let right_half = egui::Rect::from_min_max(
+                    egui::pos2((cx + 3.0).min(rect.right()), rect.top()),
+                    rect.max,
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(left_half)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                        theme::keycap(ui, "←");
+                        if self.wheel_switch_image {
+                            theme::keycap(ui, "滚轮↑");
+                        }
+                        ui.label(
+                            egui::RichText::new("上一张")
+                                .size(11.0)
+                                .color(theme::text_muted()),
+                        );
+                    },
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(right_half)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                        theme::keycap(ui, "→");
+                        if self.wheel_switch_image {
+                            theme::keycap(ui, "滚轮↓");
+                        }
+                        ui.label(
+                            egui::RichText::new("下一张")
+                                .size(11.0)
+                                .color(theme::text_muted()),
+                        );
+                    },
+                );
+
+                // 右组：分页与多页 TIFF
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                        if !self.files.is_empty() {
+                            if ui.small_button("›").on_hover_tip("下一张 (→)").clicked() {
+                                self.step_image(1);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} / {}",
+                                    self.current_index + 1,
+                                    self.files.len()
+                                ))
+                                .size(11.5)
+                                .color(theme::text_muted()),
+                            );
+                            if ui.small_button("‹").on_hover_tip("上一张 (←)").clicked() {
+                                self.step_image(-1);
+                            }
+                        }
+
+                        let tiff_pages = self
+                            .files
+                            .get(self.current_index)
+                            .and_then(|p| self.cache.get_full(p, self.current_page))
+                            .map(|d| d.page_count)
+                            .unwrap_or(1);
+                        if tiff_pages > 1 {
+                            ui.separator();
+                            if ui.small_button("]").clicked()
+                                && self.current_page + 1 < tiff_pages
+                            {
+                                self.current_page += 1;
+                                if let Some(p) = self.files.get(self.current_index) {
+                                    self.cache.request_full_with_priority(
+                                        p,
+                                        self.current_page,
+                                        true,
+                                    );
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "页 {}/{}",
+                                    self.current_page + 1,
+                                    tiff_pages
+                                ))
+                                .size(11.0)
+                                .color(theme::accent()),
+                            );
+                            if ui.small_button("[").clicked() && self.current_page > 0 {
+                                self.current_page -= 1;
+                                if let Some(p) = self.files.get(self.current_index) {
+                                    self.cache.request_full_with_priority(
+                                        p,
+                                        self.current_page,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    },
+                );
+            });
+    }
+
+    fn show_borderless_hover_controls(&mut self, ctx: &egui::Context) {
+        let rect = ctx.screen_rect();
+        let show = ctx.input(|i| {
+            i.pointer.hover_pos().is_some_and(|p| {
+                p.y - rect.top() < 56.0 && rect.right() - p.x < 180.0
+            })
+        });
+        if !show {
+            return;
+        }
+        egui::Area::new(egui::Id::new("borderless_hover_controls"))
+            .fixed_pos(egui::pos2(rect.right() - 12.0, rect.top() + 12.0))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::bg_surface_translucent())
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(90, 90, 108, 120),
+                    ))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("有边框 (B)").clicked() {
+                                self.toggle_borderless();
+                            }
+                            if ui.small_button("×").on_hover_tip("关闭 (Esc)").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                    });
+            });
+    }
+}
+
+impl eframe::App for RuPicApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.centered_once {
+            self.centered_once = true;
+            if let (Some(mon), Some(outer)) = (
+                ctx.input(|i| i.viewport().monitor_size),
+                ctx.input(|i| i.viewport().outer_rect),
+            ) {
+                let sz = outer.size();
+                let pos = egui::pos2(((mon.x - sz.x) * 0.5).max(0.0), ((mon.y - sz.y) * 0.5).max(0.0));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+        }
+        if self.cache.poll_ready() || self.dir_tree.poll_ready() {
+            ctx.request_repaint();
+        }
+        while let Ok(evt) = self.cloud_done_rx.try_recv() {
+            match evt {
+                CloudEvent::FileProgress(p, prog) => {
+                    self.downloading_files.insert(p, prog);
+                }
+                CloudEvent::FileDone(done_path) => {
+                    self.downloading_files.remove(&done_path);
+                    self.cache.invalidate_path(&done_path);
+                    self.thumb_textures.remove(&done_path);
+                    self.full_textures.retain(|k, _| k.path != done_path);
+                    self.cache.request_thumb(&done_path);
+                    if self.files.get(self.current_index) == Some(&done_path) {
+                        self.cache.request_full_with_priority(&done_path, 0, true);
+                    }
+                }
+                CloudEvent::DirDone(dir) => {
+                    self.downloading_dirs.remove(&dir);
+                    self.dir_tree.reprobe_dir(&dir);
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        if !self.fullscreen && !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
+                if inner.width() >= 420.0 && inner.height() >= 320.0 {
+                    self.last_normal_size = Some(inner.size());
+                }
+            }
+        }
+
+        self.handle_window_resize(ctx);
+        self.handle_shortcuts(ctx);
+        self.handle_dropped_files(ctx);
+
+        let active_tex = if self.is_viewing_image() {
+            self.ensure_active_texture(ctx)
+        } else {
+            None
+        };
+        let active_path = self.files.get(self.current_index).cloned();
+        if active_tex.is_some() {
+            self.preupload_neighbor_texture(ctx);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::bg_canvas()))
+            .show(ctx, |root_ui| {
+                let hide_chrome = self.window_kind == WindowKind::StandaloneViewer && self.borderless;
+                if !hide_chrome {
+                    self.show_header_bar(root_ui, ctx);
+                    self.show_bottom_bar(root_ui);
+                }
+
+                // 主界面窗口：支持「文件夹」与「时间线」双组织形式 + 内嵌看图（支持缩略图底栏）
+                if self.last_ipc_poll.elapsed().as_millis() >= 250 {
+            self.last_ipc_poll = std::time::Instant::now();
+            let is_viewer = self.window_kind == WindowKind::StandaloneViewer;
+            if let Some(payload) = crate::win_shell::poll_ipc_payload(is_viewer) {
+                if let Some(path_str) = payload.strip_prefix("file:") {
+                    self.open_file(PathBuf::from(path_str));
+                } else if let Some(rest) = payload.strip_prefix("dir:") {
+                    if let Some((rec_flag, dir_str)) = rest.split_once(':') {
+                        self.force_home = false;
+                        self.library_tab = LibraryTab::Folders;
+                        self.open_dir_with_cap(
+                            PathBuf::from(dir_str),
+                            rec_flag == "1" || self.recursive_default,
+                            true,
+                        );
+                    }
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        if self.window_kind == WindowKind::Main {
+                    // 主界面（欢迎界面）：首次打开无图库，或用户点击「回到 RuPic 主界面」
+                    if self.force_home
+                        || (!self.has_scanned_once
+                            && self.timeline_records.is_empty()
+                            && self.current_dir.is_none()
+                            && self.files.is_empty()
+                            && !self.device_scanner.is_running.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::new().fill(theme::bg_canvas()))
+                            .show_inside(root_ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(ui.available_height() * 0.24);
+                                    let (logo_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(52.0, 52.0),
+                                        Sense::hover(),
+                                    );
+                                    icons::paint_rupic_logo(ui.painter(), logo_rect);
+                                    ui.add_space(10.0);
+                                    ui.heading(
+                                        egui::RichText::new("RuPic")
+                                            .size(34.0)
+                                            .strong()
+                                            .color(theme::text_primary()),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new("极速、低占用的 Rust 原生看图软件")
+                                            .size(13.0)
+                                            .color(theme::text_muted()),
+                                    );
+                                    ui.add_space(22.0);
+                                    ui.horizontal(|ui| {
+                                        let btn_w = 232.0_f32;
+                                        ui.add_space((ui.available_width() - btn_w).max(0.0) * 0.5);
+                                        if theme::pill_button(ui, "  打开图库  ", true).clicked()
+                                        {
+                                            self.force_home = false;
+                                            if self.timeline_records.is_empty() && !self.has_scanned_once {
+                                                self.request_full_scan();
+                                            } else {
+                                                if let Ok(db) = LibraryDb::open() {
+                                                    self.timeline_records = db.query_timeline(1_000_000);
+                                                }
+                                                self.library_tab = LibraryTab::Timeline;
+                                            }
+                                        }
+                                        ui.add_space(12.0);
+                                        let open_resp =
+                                            theme::pill_button(ui, "  打开文件/文件夹  ", false);
+                                        let open_popup =
+                                            ui.make_persistent_id("rupic_home_open_popup");
+                                        if open_resp.clicked() {
+                                            ui.memory_mut(|m| m.toggle_popup(open_popup));
+                                        }
+                                        egui::popup_below_widget(
+                                            ui,
+                                            open_popup,
+                                            &open_resp,
+                                            egui::PopupCloseBehavior::CloseOnClick,
+                                            |ui| {
+                                                ui.set_min_width(148.0);
+                                                if ui.button("打开图片文件...").clicked() {
+                                                    self.pick_file_dialog();
+                                                }
+                                                if ui.button("打开文件夹...").clicked() {
+                                                    self.force_home = false;
+                                                    self.library_tab = LibraryTab::Folders;
+                                                    self.pick_folder_dialog();
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(14.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "支持直接拖入图片或文件夹（含 TIFF 多页 / RAW / PSD / SVG / HEIC / AVIF）",
+                                        )
+                                        .size(11.5)
+                                        .color(theme::text_muted()),
+                                    );
+
+                                    if !self.recent_paths.is_empty() {
+                                        ui.add_space(24.0);
+                                        let list_w = (ui.available_width() - 80.0).clamp(240.0, 440.0);
+                                        let mut clicked_path: Option<PathBuf> = None;
+                                        let mut clear_all = false;
+                                        ui.allocate_ui(Vec2::new(list_w, 0.0), |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("最近打开")
+                                                        .size(11.0)
+                                                        .color(theme::text_muted()),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let clr = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new("清除历史")
+                                                                        .size(11.0)
+                                                                        .color(theme::text_muted()),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_tip("清空打开历史记录");
+                                                        if clr.hovered() {
+                                                            ctx.set_cursor_icon(
+                                                                CursorIcon::PointingHand,
+                                                            );
+                                                        }
+                                                        if clr.clicked() {
+                                                            clear_all = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            for p in self.recent_paths.iter().take(6) {
+                                                let tag = if p.is_dir() { "文件夹" } else { "文件" };
+                                                let disp = format!("[{tag}] {}", p.display());
+                                                let row = ui
+                                                    .add_sized(
+                                                        [list_w, 22.0],
+                                                        egui::Label::new(
+                                                            egui::RichText::new(disp)
+                                                                .size(11.5)
+                                                                .color(theme::text_muted()),
+                                                        )
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_tip(p.display().to_string());
+                                                if row.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        row.rect.expand2(Vec2::new(6.0, 1.0)),
+                                                        CornerRadius::same(5),
+                                                        theme::bg_pill_hover(),
+                                                    );
+                                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                                }
+                                                if row.clicked() {
+                                                    clicked_path = Some(p.clone());
+                                                }
+                                            }
+                                        });
+                                        if clear_all {
+                                            self.recent_paths.clear();
+                                            self.save_config();
+                                        } else if let Some(p) = clicked_path {
+                                            if p.is_dir() {
+                                                self.force_home = false;
+                                                self.library_tab = LibraryTab::Folders;
+                                                self.open_dir_with_cap(
+                                                    p,
+                                                    self.recursive_default,
+                                                    false,
+                                                );
+                                            } else if p.is_file() {
+                                                self.record_recent(&p);
+                                                spawn_new_viewer_window(&p);
+                                            } else {
+                                                self.recent_paths.retain(|x| x != &p);
+                                                self.save_config();
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        return;
+                    }
+
+                    if self.library_tab == LibraryTab::Timeline {
+                        let embedded_flag = self.embedded_viewer;
+                        let show_filmstrip = self.show_filmstrip;
+                        let filmstrip_dock = self.filmstrip_dock;
+                        let active_tex_clone = active_tex.clone();
+                        let active_path_clone = active_path.clone();
+                        let mut viewer_state = std::mem::take(&mut self.viewer);
+                        let files_len = self.files.len();
+                        let current_index = self.current_index;
+                        let mut filmstrip_select: Option<usize> = None;
+                        let mut filmstrip_settings = false;
+                        let scroll_to_active = self.scroll_filmstrip_to_active;
+                        let mut embedded_canvas_action = viewer::CanvasAction::default();
+                        let show_info = self.show_info;
+                        let edit_active = self.edit_session.is_some();
+                        let wheel_switch = self.wheel_switch_image;
+                        let mut edit_session_opt = self.edit_session.take();
+                        let mut exit_edit = false;
+                        let mut saved_overwrite_path: Option<PathBuf> = None;
+
+                        let tl_filtered: Vec<PhotoRecord> = if self.search_query.is_empty() {
+                            self.timeline_records.clone()
+                        } else {
+                            let q = self.search_query.to_ascii_lowercase();
+                            self.timeline_records
+                                .iter()
+                                .filter(|r| {
+                                    r.path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                                })
+                                .cloned()
+                                .collect()
+                        };
+                        let prev_time_selected = self.time_tree.selected;
+                        let tl_act = timeline::show_timeline(
+                            root_ui,
+                            ctx,
+                            &tl_filtered,
+                            &self.selected_paths,
+                            &self.downloading_files,
+                            &mut self.search_query,
+                            &mut self.search_scope,
+                            &mut self.focus_search,
+                            &mut self.time_tree,
+                            &self.device_scanner,
+                            self.has_scanned_once,
+                            &mut self.gallery_layout,
+                            &mut self.thumb_size,
+                            &mut self.show_dir_tree,
+                            show_info,
+                            edit_active,
+                            embedded_flag,
+                            &mut self.cache,
+                            &mut self.thumb_textures,
+                            |ui, cache, thumb_textures| {
+                                if show_filmstrip && !self.files.is_empty() {
+                                    let fact = filmstrip::show_filmstrip(
+                                        ui,
+                                        ctx,
+                                        filmstrip_dock,
+                                        &self.files,
+                                        current_index,
+                                        scroll_to_active,
+                                        cache,
+                                        thumb_textures,
+                                    );
+                                    filmstrip_select = fact.select_index;
+                                    filmstrip_settings = fact.open_settings;
+                                }
+                                egui::CentralPanel::default()
+                                    .frame(egui::Frame::new().fill(theme::bg_canvas()))
+                                    .show_inside(ui, |ui| {
+                                        if let Some(ref mut es) = edit_session_opt {
+                                            if let Some(ref tex) = es.texture.clone() {
+                                                let disable_pan = es.tool != editor::EditTool::None;
+                                                embedded_canvas_action = viewer::render_image_canvas(
+                                                    ui,
+                                                    ctx,
+                                                    tex,
+                                                    &mut viewer_state,
+                                                    false,
+                                                    false,
+                                                    false,
+                                                    self.show_checkerboard,
+                                                    wheel_switch,
+                                                    disable_pan,
+                                                );
+                                                let (ea, blocked) = editor::show_edit_floating_bars(
+                                                    ctx,
+                                                    ui.max_rect(),
+                                                    viewer_state.last_image_rect,
+                                                    es,
+                                                );
+                                                if ea.exit {
+                                                    exit_edit = true;
+                                                }
+                                                if ea.saved_overwrite {
+                                                    saved_overwrite_path = Some(es.path.clone());
+                                                }
+                                                editor::handle_and_paint_canvas_overlay(
+                                                    ui,
+                                                    ctx,
+                                                    viewer_state.last_image_rect,
+                                                    &blocked,
+                                                    es,
+                                                );
+                                            }
+                                        } else if let Some((_, ref tex)) = active_tex_clone {
+                                            embedded_canvas_action = viewer::render_image_canvas(
+                                                ui,
+                                                ctx,
+                                                tex,
+                                                &mut viewer_state,
+                                                false,
+                                                false,
+                                                true,
+                                                self.show_checkerboard,
+                                                wheel_switch,
+                                                false,
+                                            );
+                                        } else if active_path_clone.is_some() && files_len > 0 {
+                                            ui.centered_and_justified(|ui| {
+                                                ui.spinner();
+                                            });
+                                        }
+                                    });
+                            },
+                        );
+                        self.edit_session = if exit_edit { None } else { edit_session_opt };
+                        if let Some(p) = saved_overwrite_path {
+                            self.full_textures.retain(|k, _| k.path != p);
+                            self.thumb_textures.remove(&p);
+                            self.cache.request_full_with_priority(&p, 0, true);
+                        }
+                        self.viewer = viewer_state;
+                        self.handle_canvas_action(ctx, embedded_canvas_action, active_path.as_ref());
+                        self.scroll_filmstrip_to_active = false;
+                        if tl_act.toggle_edit {
+                            self.toggle_edit_mode(ctx);
+                        }
+                        if let Some(idx) = filmstrip_select {
+                            self.go_to(idx);
+                        }
+                        if filmstrip_settings {
+                            self.show_settings = true;
+                        }
+                        if embedded_flag && active_tex.is_none() && !self.files.is_empty() {
+                            self.cache.prefetch_window(
+                                &self.files,
+                                self.current_index,
+                                self.current_page,
+                            );
+                        }
+                        if tl_act.config_changed {
+                            self.save_config();
+                        }
+                        if tl_act.start_scan {
+                            self.request_full_scan();
+                        }
+                        if tl_act.toggle_pause {
+                            self.device_scanner.toggle_pause();
+                        }
+                        if tl_act.refresh_db {
+                            if let Ok(db) = LibraryDb::open() {
+                                self.timeline_records = db.query_timeline(1_000_000);
+                            }
+                        }
+                        if tl_act.switch_to_folders {
+                            self.ensure_folder_loaded();
+                            self.library_tab = LibraryTab::Folders;
+                            self.embedded_viewer = false;
+                            self.last_view = LastView::Folders;
+                            self.save_config();
+                        }
+                        if tl_act.exit_embedded {
+                            self.embedded_viewer = false;
+                        }
+                        if self.embedded_viewer
+                            && tl_act.open_path.is_none()
+                            && self.time_tree.selected != prev_time_selected
+                        {
+                            self.sync_timeline_embedded_viewer();
+                        }
+                        if tl_act.toggle_info {
+                            self.show_info = !self.show_info;
+                            if self.show_info {
+                                self.info_just_opened = true;
+                            }
+                        }
+                        if let Some(path) = tl_act.select_path {
+                            self.selected_timeline_path = Some(path);
+                        }
+                        if let Some((clicked, ctrl, shift)) = tl_act.select_click {
+                            let ordered: Vec<PathBuf> = tl_filtered
+                                .iter()
+                                .filter(|r| self.time_tree.matches(r.taken_ts))
+                                .map(|r| r.path.clone())
+                                .collect();
+                            self.apply_gallery_selection(&ordered, clicked, ctrl, shift);
+                        }
+                        if let Some(path) = tl_act.download_cloud {
+                            self.spawn_cloud_download(&path);
+                        }
+                        if tl_act.delete_selected {
+                            self.delete_selected_images();
+                        }
+                        if let Some(path) = tl_act.open_new_window {
+                            spawn_new_viewer_window(&path);
+                        }
+                        if let Some(path) = tl_act.copy_image {
+                            self.copy_image_file_to_clipboard(&path);
+                        }
+                        if let Some(path) = tl_act.reveal_in_explorer {
+                            crate::win_shell::reveal_in_explorer(&path);
+                        }
+                        if let Some(path) = tl_act.delete_path {
+                            self.delete_image(&path);
+                        }
+                        if let Some(path) = tl_act.set_wallpaper {
+                            let _ = crate::win_shell::set_as_wallpaper(&path);
+                        }
+                        if let Some(path) = tl_act.open_path {
+                            // 保持在时间线视图中打开大图，左侧保留时间线侧栏
+                            let list: Vec<PathBuf> = self
+                                .timeline_records
+                                .iter()
+                                .filter(|r| self.time_tree.matches(r.taken_ts))
+                                .map(|r| r.path.clone())
+                                .collect();
+                            let idx = list.iter().position(|p| p == &path).unwrap_or(0);
+                            self.files = if list.is_empty() { vec![path] } else { list };
+                            self.current_index = idx;
+                            self.current_page = 0;
+                            self.embedded_viewer = true;
+                            self.viewer.reset_view();
+                            self.scroll_filmstrip_to_active = true;
+                            self.cache.prefetch_window(&self.files, self.current_index, 0);
+                        }
+                        return;
+                    }
+
+                    let embedded_flag = self.embedded_viewer;
+                    let show_filmstrip = self.show_filmstrip;
+                    let filmstrip_dock = self.filmstrip_dock;
+                    let active_tex_clone = active_tex.clone();
+                    let active_path_clone = active_path.clone();
+                    let mut viewer_state = std::mem::take(&mut self.viewer);
+                    let files_len = self.files.len();
+                    let current_index = self.current_index;
+                    let mut filmstrip_select: Option<usize> = None;
+                    let mut filmstrip_settings = false;
+                    let scroll_to_active = self.scroll_filmstrip_to_active;
+
+                    let mut embedded_canvas_action = viewer::CanvasAction::default();
+                    let show_info = self.show_info;
+                    let edit_active = self.edit_session.is_some();
+                    let wheel_switch = self.wheel_switch_image;
+                    let mut edit_session_opt = self.edit_session.take();
+                    let mut exit_edit = false;
+                    let mut saved_overwrite_path: Option<PathBuf> = None;
+
+                    let br_filtered: Vec<PathBuf> = if self.search_query.is_empty() {
+                        self.files.clone()
+                    } else if self.search_scope == SearchScope::WholeLibrary {
+                        if self.timeline_records.is_empty() {
+                            if let Ok(db) = LibraryDb::open() {
+                                self.timeline_records = db.query_timeline(1_000_000);
+                            }
+                        }
+                        let q = self.search_query.to_ascii_lowercase();
+                        self.timeline_records
+                            .iter()
+                            .filter(|r| {
+                                r.path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                            })
+                            .map(|r| r.path.clone())
+                            .collect()
+                    } else {
+                        let q = self.search_query.to_ascii_lowercase();
+                        self.files
+                            .iter()
+                            .filter(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    let act = browser::show_browser(
+                        root_ui,
+                        ctx,
+                        self.current_dir.as_ref(),
+                        &mut self.dir_tree,
+                        &br_filtered,
+                        current_index,
+                        &self.selected_paths,
+                        &self.downloading_files,
+                        &self.downloading_dirs,
+                        &mut self.search_query,
+                        &mut self.search_scope,
+                        &mut self.focus_search,
+                        &mut self.gallery_layout,
+                        &mut self.sort_by,
+                        &mut self.thumb_size,
+                        &mut self.show_dir_tree,
+                        show_info,
+                        edit_active,
+                        embedded_flag,
+                        &mut self.cache,
+                        &mut self.thumb_textures,
+                        |ui, cache, thumb_textures| {
+                            if show_filmstrip && !self.files.is_empty() {
+                                let fact = filmstrip::show_filmstrip(
+                                    ui,
+                                    ctx,
+                                    filmstrip_dock,
+                                    &self.files,
+                                    current_index,
+                                    scroll_to_active,
+                                    cache,
+                                    thumb_textures,
+                                );
+                                filmstrip_select = fact.select_index;
+                                filmstrip_settings = fact.open_settings;
+                            }
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::new().fill(theme::bg_canvas()))
+                                .show_inside(ui, |ui| {
+                                    if let Some(ref mut es) = edit_session_opt {
+                                        if let Some(ref tex) = es.texture.clone() {
+                                            let disable_pan = es.tool != editor::EditTool::None;
+                                            embedded_canvas_action = viewer::render_image_canvas(
+                                                ui,
+                                                ctx,
+                                                tex,
+                                                &mut viewer_state,
+                                                false,
+                                                false,
+                                                false,
+                                                self.show_checkerboard,
+                                                wheel_switch,
+                                                disable_pan,
+                                            );
+                                            let (ea, blocked) = editor::show_edit_floating_bars(
+                                                ctx,
+                                                ui.max_rect(),
+                                                viewer_state.last_image_rect,
+                                                es,
+                                            );
+                                            if ea.exit {
+                                                exit_edit = true;
+                                            }
+                                            if ea.saved_overwrite {
+                                                saved_overwrite_path = Some(es.path.clone());
+                                            }
+                                            editor::handle_and_paint_canvas_overlay(
+                                                ui,
+                                                ctx,
+                                                viewer_state.last_image_rect,
+                                                &blocked,
+                                                es,
+                                            );
+                                        }
+                                    } else if let Some((_, ref tex)) = active_tex_clone {
+                                        embedded_canvas_action = viewer::render_image_canvas(
+                                            ui,
+                                            ctx,
+                                            tex,
+                                            &mut viewer_state,
+                                            false,
+                                            false,
+                                            true,
+                                            self.show_checkerboard,
+                                            wheel_switch,
+                                            false,
+                                        );
+                                    } else if active_path_clone.is_some() && files_len > 0 {
+                                        ui.centered_and_justified(|ui| {
+                                            ui.spinner();
+                                        });
+                                    }
+                                });
+                        },
+                    );
+                    self.edit_session = if exit_edit { None } else { edit_session_opt };
+                    if let Some(p) = saved_overwrite_path {
+                        self.full_textures.retain(|k, _| k.path != p);
+                        self.thumb_textures.remove(&p);
+                        self.cache.request_full_with_priority(&p, 0, true);
+                    }
+                    self.viewer = viewer_state;
+                    self.handle_canvas_action(ctx, embedded_canvas_action, active_path.as_ref());
+                    self.scroll_filmstrip_to_active = false;
+                    if act.toggle_edit {
+                        self.toggle_edit_mode(ctx);
+                    }
+                    if let Some(idx) = filmstrip_select {
+                        self.go_to(idx);
+                    }
+                    if filmstrip_settings {
+                        self.show_settings = true;
+                    }
+
+                    if embedded_flag && active_tex.is_none() && !self.files.is_empty() {
+                        self.cache
+                            .prefetch_window(&self.files, self.current_index, self.current_page);
+                    }
+                    if act.config_changed {
+                        self.save_config();
+                    }
+                    if act.sort_changed {
+                        let selected = self.files.get(self.current_index).cloned();
+                        scanner::sort_files(&mut self.files, self.sort_by);
+                        if let Some(sel) = selected {
+                            if let Some(pos) = self.files.iter().position(|p| p == &sel) {
+                                self.current_index = pos;
+                            }
+                        }
+                    }
+                    if let Some(idx) = act.select_index {
+                        if let Some(p) = br_filtered.get(idx) {
+                            if let Some(orig) = self.files.iter().position(|x| x == p) {
+                                self.current_index = orig;
+                            }
+                        }
+                    }
+                    if let Some((clicked, ctrl, shift)) = act.select_click {
+                        self.apply_gallery_selection(&br_filtered, clicked, ctrl, shift);
+                    }
+                    if let Some(path) = act.download_cloud {
+                        self.spawn_cloud_download(&path);
+                    }
+                    if let Some(dir) = act.download_cloud_dir {
+                        self.spawn_cloud_dir_download(dir);
+                    }
+                    if act.delete_selected {
+                        self.delete_selected_images();
+                    }
+                    if let Some(idx) = act.open_index {
+                        let orig = br_filtered
+                            .get(idx)
+                            .and_then(|p| self.files.iter().position(|x| x == p))
+                            .unwrap_or(idx);
+                        self.go_to(orig);
+                        self.embedded_viewer = true;
+                        self.viewer.reset_view();
+                        self.cache
+                            .prefetch_window(&self.files, self.current_index, 0);
+                    }
+                    if let Some(path) = act.open_new_window {
+                        spawn_new_viewer_window(&path);
+                    }
+                    if let Some(path) = act.copy_image {
+                        self.copy_image_file_to_clipboard(&path);
+                    }
+                    if let Some(path) = act.reveal_in_explorer {
+                        crate::win_shell::reveal_in_explorer(&path);
+                    }
+                    if let Some(path) = act.delete_path {
+                        self.delete_image(&path);
+                    }
+                    if let Some(path) = act.set_wallpaper {
+                        let _ = crate::win_shell::set_as_wallpaper(&path);
+                    }
+                    if let Some(dir) = act.select_dir {
+                        self.select_dir_in_tree(dir);
+                    }
+                    if let Some(hdir) = act.hide_dir {
+                        if !self.hidden_dirs.contains(&hdir) {
+                            self.hidden_dirs.push(hdir.clone());
+                            self.dir_tree.set_hidden_dirs(&self.hidden_dirs);
+                            self.save_config();
+                        }
+                        if self.current_dir.as_ref().is_some_and(|c| c.starts_with(&hdir)) {
+                            self.current_dir = None;
+                            self.files.clear();
+                            self.embedded_viewer = false;
+                        }
+                    }
+                    if act.toggle_info {
+                        self.show_info = !self.show_info;
+                        if self.show_info {
+                            self.info_just_opened = true;
+                        }
+                    }
+                    if act.exit_embedded {
+                        self.embedded_viewer = false;
+                    }
+                    if act.switch_to_timeline {
+                        if let Ok(db) = LibraryDb::open() {
+                            self.timeline_records = db.query_timeline(1_000_000);
+                        }
+                        self.library_tab = LibraryTab::Timeline;
+                        self.embedded_viewer = false;
+                        self.last_view = LastView::Timeline;
+                        self.save_config();
+                    }
+                    if act.refresh_dir {
+                        if let Some(dir) = self.current_dir.clone() {
+                            self.select_dir_in_tree(dir);
+                        }
+                    }
+                    if act.pick_folder {
+                        self.pick_folder_dialog();
+                    }
+                    return;
+                }
+
+                // 独立看图窗口：支持四边可吸附缩略图栏与无边框模式
+                if self.show_filmstrip && !self.files.is_empty() {
+                    let act = filmstrip::show_filmstrip(
+                        root_ui,
+                        ctx,
+                        self.filmstrip_dock,
+                        &self.files,
+                        self.current_index,
+                        self.scroll_filmstrip_to_active,
+                        &mut self.cache,
+                        &mut self.thumb_textures,
+                    );
+                    self.scroll_filmstrip_to_active = false;
+                    if let Some(idx) = act.select_index {
+                        self.go_to(idx);
+                    }
+                    if act.open_settings {
+                        self.show_settings = true;
+                    }
+                }
+
+                let mut edit_session_opt = self.edit_session.take();
+                let mut exit_edit = false;
+                let mut saved_overwrite_path: Option<PathBuf> = None;
+                let wheel_switch = self.wheel_switch_image;
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::bg_canvas()))
+                    .show_inside(root_ui, |ui| {
+                        if let Some(ref mut es) = edit_session_opt {
+                            if let Some(ref tex) = es.texture.clone() {
+                                let disable_pan = es.tool != editor::EditTool::None;
+                                let ca = viewer::render_image_canvas(
+                                    ui,
+                                    ctx,
+                                    tex,
+                                    &mut self.viewer,
+                                    self.borderless,
+                                    false,
+                                    false,
+                                    self.show_checkerboard,
+                                    wheel_switch,
+                                    disable_pan,
+                                );
+                                let (ea, blocked) = editor::show_edit_floating_bars(
+                                    ctx,
+                                    ui.max_rect(),
+                                    self.viewer.last_image_rect,
+                                    es,
+                                );
+                                if ea.exit {
+                                    exit_edit = true;
+                                }
+                                if ea.saved_overwrite {
+                                    saved_overwrite_path = Some(es.path.clone());
+                                }
+                                editor::handle_and_paint_canvas_overlay(
+                                    ui,
+                                    ctx,
+                                    self.viewer.last_image_rect,
+                                    &blocked,
+                                    es,
+                                );
+                                self.handle_canvas_action(ctx, ca, active_path.as_ref());
+                            }
+                        } else if let Some((_, ref tex)) = active_tex {
+                            let ca = viewer::render_image_canvas(
+                                ui,
+                                ctx,
+                                tex,
+                                &mut self.viewer,
+                                self.borderless,
+                                false,
+                                false,
+                                self.show_checkerboard,
+                                wheel_switch,
+                                false,
+                            );
+                            self.handle_canvas_action(ctx, ca, active_path.as_ref());
+                        } else if let Some(ref path) = active_path {
+                            if let Some(err) = self.cache.get_error(path, self.current_page) {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("加载失败：{err}"))
+                                            .color(Color32::from_rgb(248, 113, 113)),
+                                    );
+                                });
+                            } else {
+                                self.cache.prefetch_window(
+                                    &self.files,
+                                    self.current_index,
+                                    self.current_page,
+                                );
+                                if let Some(thumb) = self.thumb_textures.get(path) {
+                                    let ca = viewer::render_image_canvas(
+                                        ui,
+                                        ctx,
+                                        thumb,
+                                        &mut self.viewer,
+                                        self.borderless,
+                                        true,
+                                        false,
+                                        self.show_checkerboard,
+                                        wheel_switch,
+                                        false,
+                                    );
+                                    self.handle_canvas_action(ctx, ca, Some(path));
+                                } else {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.spinner();
+                                    });
+                                }
+                            }
+                        }
+                    });
+                self.edit_session = if exit_edit { None } else { edit_session_opt };
+                if let Some(p) = saved_overwrite_path {
+                    self.full_textures.retain(|k, _| k.path != p);
+                    self.thumb_textures.remove(&p);
+                    self.cache.request_full_with_priority(&p, 0, true);
+                }
+            });
+
+        if self.window_kind == WindowKind::StandaloneViewer && self.borderless {
+            self.show_borderless_hover_controls(ctx);
+        }
+
+        if self.last_ipc_poll.elapsed().as_millis() >= 250 {
+            self.last_ipc_poll = std::time::Instant::now();
+            let is_viewer = self.window_kind == WindowKind::StandaloneViewer;
+            if let Some(payload) = crate::win_shell::poll_ipc_payload(is_viewer) {
+                if let Some(path_str) = payload.strip_prefix("file:") {
+                    self.open_file(PathBuf::from(path_str));
+                } else if let Some(rest) = payload.strip_prefix("dir:") {
+                    if let Some((rec_flag, dir_str)) = rest.split_once(':') {
+                        self.force_home = false;
+                        self.library_tab = LibraryTab::Folders;
+                        self.open_dir_with_cap(
+                            PathBuf::from(dir_str),
+                            rec_flag == "1" || self.recursive_default,
+                            true,
+                        );
+                    }
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        if self.window_kind == WindowKind::Main {
+            let scanning = self
+                .device_scanner
+                .is_running
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if scanning && self.last_timeline_refresh.elapsed().as_secs() >= 2 {
+                if let Ok(db) = LibraryDb::open() {
+                    self.timeline_records = db.query_timeline(1_000_000);
+                }
+                self.last_timeline_refresh = std::time::Instant::now();
+            }
+            // 扫描完成自动刷新、展开左侧视图信息栏并进入时间线视图
+            if self.was_scanning && !scanning {
+                if let Ok(db) = LibraryDb::open() {
+                    self.timeline_records = db.query_timeline(1_000_000);
+                }
+                self.show_dir_tree = true;
+                self.save_config();
+                self.library_tab = LibraryTab::Timeline;
+                self.embedded_viewer = false;
+            }
+            self.was_scanning = scanning;
+        }
+
+        if self.is_viewing_image() && self.show_info {
+            if let Some(ref path) = active_path {
+                let decoded = self
+                    .cache
+                    .get_full(path, self.current_page)
+                    .map(|arc| arc.as_ref());
+                info_panel::show_info_panel(
+                    ctx,
+                    path,
+                    decoded,
+                    &mut self.show_info,
+                    self.info_just_opened,
+                );
+            }
+        }
+        self.info_just_opened = false;
+
+        let prev_dock = self.filmstrip_dock;
+        let prev_recursive = self.recursive_default;
+        let prev_avoid_cloud = self.avoid_network_and_cloud;
+        if let Some(ref mut es) = self.edit_session {
+            editor::show_history_panel(ctx, es);
+        }
+
+        let prev_icc = self.enable_icc_color_mgmt;
+        if settings_panel::show_settings_panel(
+            ctx,
+            &mut self.show_settings,
+            &mut self.theme_mode,
+            &mut self.custom_accent,
+            &mut self.startup_screen,
+            &mut self.filmstrip_dock,
+            &mut self.gallery_layout,
+            &mut self.show_dir_tree,
+            &mut self.recursive_default,
+            &mut self.filter_small_images,
+            &mut self.min_image_edge,
+            &mut self.min_image_kb,
+            &mut self.filter_corrupt_images,
+            &mut self.avoid_network_and_cloud,
+            &mut self.custom_excluded_dirs,
+            &mut self.wheel_switch_image,
+            &mut self.enable_icc_color_mgmt,
+            &mut self.hidden_dirs,
+            &mut self.shell_status_msg,
+        ) {
+            if self.enable_icc_color_mgmt != prev_icc {
+                crate::color_mgmt::set_icc_enabled(self.enable_icc_color_mgmt);
+                self.full_textures.clear();
+            }
+            self.dir_tree.set_hidden_dirs(&self.hidden_dirs);
+            self.save_config();
+            if self.recursive_default != prev_recursive {
+                self.recursive_active = self.recursive_default;
+                if let Some(dir) = self.current_dir.clone() {
+                    self.select_dir_in_tree(dir);
+                }
+            }
+            if self.avoid_network_and_cloud && !prev_avoid_cloud {
+                if let Ok(mut db) = LibraryDb::open() {
+                    db.prune_excluded(true);
+                    self.timeline_records = db.query_timeline(1_000_000);
+                }
+            }
+        }
+        if self.filmstrip_dock != prev_dock {
+            self.scroll_filmstrip_to_active = true;
+        }
+
+        // 首次扫描过滤确认弹窗
+        if self.show_scan_prompt {
+            let mut keep_open = self.show_scan_prompt;
+            let mut start_now = false;
+            egui::Window::new("首次扫描选项")
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(320.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::bg_surface_translucent())
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(16))
+                        .stroke(Stroke::new(1.0_f32, theme::border_subtle())),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new("开始全设备扫描前，请选择过滤选项（后续可在设置面板中随时修改）：")
+                            .size(12.0)
+                            .color(theme::text_muted()),
+                    );
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.filter_small_images, "过滤小图片（< 15 KB 或 < 128×128）");
+                    ui.checkbox(&mut self.filter_corrupt_images, "过滤已损坏的图片");
+                    ui.checkbox(
+                        &mut self.avoid_network_and_cloud,
+                        "避开网络位置与云端占位文件（OneDrive 等）",
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if theme::pill_button(ui, "  开始扫描  ", true).clicked() {
+                            start_now = true;
+                        }
+                        if theme::pill_button(ui, "  取消  ", false).clicked() {
+                            self.show_scan_prompt = false;
+                        }
+                    });
+                });
+            if !keep_open {
+                self.show_scan_prompt = false;
+            }
+            if start_now {
+                self.show_scan_prompt = false;
+                self.has_scanned_once = true;
+                self.save_config();
+                let opts = self.scan_options();
+                self.library_tab = LibraryTab::Timeline;
+                self.device_scanner.start_full_scan(opts.clone());
+                for drive in crate::win_shell::list_fixed_drives() {
+                    device_scanner::start_watcher(drive, opts.clone());
+                }
+            }
+        }
+    }
+}
