@@ -30,10 +30,27 @@ Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -Force
 Remove-Item -Path $StageDir -Recurse -Force
 Write-Host "已生成: $ZipPath" -ForegroundColor Green
 
-$Iscc = Get-Command iscc -ErrorAction SilentlyContinue
-if ($null -ne $Iscc) {
-    Write-Host "==> 检测到 Inno Setup，正在编译安装包 EXE..."
-    & $Iscc.Source "/DMyAppVersion=$Version" "packaging\RuPic.iss"
+$IsccPath = $null
+$IsccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+if ($null -ne $IsccCmd) {
+    $IsccPath = $IsccCmd.Source
+} else {
+    $candidates = @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) {
+            $IsccPath = $c
+            break
+        }
+    }
+}
+
+if ($null -ne $IsccPath) {
+    Write-Host "==> 检测到 Inno Setup ($IsccPath)，正在编译安装包 EXE..."
+    & $IsccPath "/DMyAppVersion=$Version" "packaging\RuPic.iss"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Host "==> 未检测到 iscc.exe，跳过 EXE 安装包编译（GitHub Actions 将自动生成）。" -ForegroundColor Yellow
