@@ -106,6 +106,12 @@ pub struct RuPicApp {
     custom_excluded_dirs: Vec<PathBuf>,
     wheel_switch_image: bool,
     enable_icc_color_mgmt: bool,
+    language: crate::i18n::Language,
+    auto_check_updates: bool,
+    update_tx: crossbeam_channel::Sender<crate::updater::UpdateCheckResult>,
+    update_rx: crossbeam_channel::Receiver<crate::updater::UpdateCheckResult>,
+    available_update: Option<crate::updater::UpdateInfo>,
+    update_status_msg: Option<String>,
     edit_session: Option<editor::EditSession>,
     startup_screen: StartupScreen,
     last_view: LastView,
@@ -201,6 +207,18 @@ impl RuPicApp {
             custom_excluded_dirs: cfg.custom_excluded_dirs,
             wheel_switch_image: cfg.wheel_switch_image,
             enable_icc_color_mgmt: cfg.enable_icc_color_mgmt,
+            language: cfg.language,
+            auto_check_updates: cfg.auto_check_updates,
+            update_tx: {
+                let (tx, _rx) = crossbeam_channel::unbounded();
+                tx
+            },
+            update_rx: {
+                let (_tx, rx) = crossbeam_channel::unbounded();
+                rx
+            },
+            available_update: None,
+            update_status_msg: None,
             edit_session: None,
             startup_screen: cfg.startup_screen,
             last_view: cfg.last_view,
@@ -233,13 +251,20 @@ impl RuPicApp {
             anim_texture: None,
         };
 
+        crate::i18n::set_language(app.language);
         crate::color_mgmt::set_icc_enabled(app.enable_icc_color_mgmt);
+        let (up_tx, up_rx) = crossbeam_channel::unbounded();
+        app.update_tx = up_tx;
+        app.update_rx = up_rx;
+        if app.auto_check_updates && !matches!(launch, LaunchMode::File(_)) {
+            crate::updater::spawn_check_update(app.update_tx.clone(), 2);
+        }
         app.dir_tree.set_hidden_dirs(&app.hidden_dirs);
         let (cd_tx, cd_rx) = crossbeam_channel::unbounded();
         app.cloud_done_tx = cd_tx;
         app.cloud_done_rx = cd_rx;
         match launch {
-            LaunchMode::Empty | LaunchMode::QuickLookDaemon => {
+            LaunchMode::Empty | LaunchMode::SpaceDaemon => {
                 app.window_kind = WindowKind::Main;
                 if let Ok(db) = LibraryDb::open() {
                     app.timeline_records = db.query_timeline(1_000_000);
@@ -308,6 +333,8 @@ impl RuPicApp {
             custom_excluded_dirs: self.custom_excluded_dirs.clone(),
             wheel_switch_image: self.wheel_switch_image,
             enable_icc_color_mgmt: self.enable_icc_color_mgmt,
+            language: self.language,
+            auto_check_updates: self.auto_check_updates,
             startup_screen: self.startup_screen,
             last_view: self.last_view,
             hidden_dirs: self.hidden_dirs.clone(),
@@ -1277,7 +1304,10 @@ impl RuPicApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                        if icons::win_close_button(ui).on_hover_tip("关闭 (Esc)").clicked() {
+                        if icons::win_close_button(ui)
+                            .on_hover_tip(crate::i18n::t("关闭 (Esc)", "Close (Esc)"))
+                            .clicked()
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         let is_max = self
@@ -1285,7 +1315,11 @@ impl RuPicApp {
                             .map(crate::win_shell::is_window_maximized)
                             .unwrap_or_else(|| ctx.input(|i| i.viewport().maximized.unwrap_or(false)));
                         if icons::win_max_button(ui, is_max)
-                            .on_hover_tip(if is_max { "向下还原" } else { "最大化" })
+                            .on_hover_tip(if is_max {
+                                crate::i18n::t("向下还原", "Restore")
+                            } else {
+                                crate::i18n::t("最大化", "Maximize")
+                            })
                             .clicked()
                         {
                             if let Some(hwnd) = self.hwnd {
@@ -1299,7 +1333,10 @@ impl RuPicApp {
                                 }
                             }
                         }
-                        if icons::win_min_button(ui).on_hover_tip("最小化").clicked() {
+                        if icons::win_min_button(ui)
+                            .on_hover_tip(crate::i18n::t("最小化", "Minimize"))
+                            .clicked()
+                        {
                             if let Some(hwnd) = self.hwnd {
                                 crate::win_shell::minimize_window(hwnd);
                             } else {
@@ -1920,7 +1957,10 @@ impl eframe::App for RuPicApp {
                                     ui.add_space(14.0);
                                     ui.label(
                                         egui::RichText::new(
-                                            "支持直接拖入图片或文件夹（含 TIFF 多页 / RAW / PSD / SVG / HEIC / AVIF）",
+                                            crate::i18n::t(
+                                                "拖放图片或文件夹即可开始浏览",
+                                                "Drop images or folders here to start browsing",
+                                            ),
                                         )
                                         .size(11.5)
                                         .color(theme::text_muted()),
@@ -2726,6 +2766,7 @@ impl eframe::App for RuPicApp {
             editor::show_history_panel(ctx, es);
         }
 
+        let mut on_check_update = false;
         let prev_icc = self.enable_icc_color_mgmt;
         if settings_panel::show_settings_panel(
             ctx,
@@ -2745,6 +2786,10 @@ impl eframe::App for RuPicApp {
             &mut self.custom_excluded_dirs,
             &mut self.wheel_switch_image,
             &mut self.enable_icc_color_mgmt,
+            &mut self.language,
+            &mut self.auto_check_updates,
+            &mut self.update_status_msg,
+            &mut on_check_update,
             &mut self.hidden_dirs,
             &mut self.shell_status_msg,
         ) {
@@ -2765,6 +2810,110 @@ impl eframe::App for RuPicApp {
                     db.prune_excluded(true);
                     self.timeline_records = db.query_timeline(1_000_000);
                 }
+            }
+        }
+        if on_check_update {
+            crate::updater::spawn_check_update(self.update_tx.clone(), 0);
+        }
+
+        // 轮询后台 GitHub 更新检查结果
+        while let Ok(res) = self.update_rx.try_recv() {
+            match res {
+                crate::updater::UpdateCheckResult::Available(info) => {
+                    self.update_status_msg = Some(if crate::i18n::is_english() {
+                        format!("New version {} available", info.version)
+                    } else {
+                        format!("发现新版本 {}", info.version)
+                    });
+                    self.available_update = Some(info);
+                }
+                crate::updater::UpdateCheckResult::UpToDate => {
+                    self.update_status_msg = Some(
+                        crate::i18n::t("已是最新版本", "Up to date").to_owned(),
+                    );
+                }
+                crate::updater::UpdateCheckResult::Failed(_) => {
+                    self.update_status_msg = Some(
+                        crate::i18n::t("检查更新失败", "Update check failed").to_owned(),
+                    );
+                }
+            }
+        }
+
+        // 右下角更新提示卡片（遵循 RuPic 主题风格）
+        if let Some(info) = self.available_update.clone() {
+            let mut dismiss = false;
+            egui::Area::new(egui::Id::new("rupic_update_toast"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -48.0))
+                .order(egui::Order::Foreground)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::bg_surface())
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14))
+                        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+                        .show(ui, |ui| {
+                            ui.set_width(272.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::t(
+                                        "发现新版本",
+                                        "Update Available",
+                                    ))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&info.version)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::accent()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icons::win_close_button(ui).clicked() {
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
+                            });
+                            if !info.notes.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(&info.notes)
+                                        .size(11.5)
+                                        .color(theme::text_muted()),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if theme::pill_button(
+                                    ui,
+                                    crate::i18n::t("前往下载", "Download"),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    crate::updater::open_url_in_browser(&info.url);
+                                    dismiss = true;
+                                }
+                                if theme::pill_button(
+                                    ui,
+                                    crate::i18n::t("稍后提醒", "Later"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                });
+            if dismiss {
+                self.available_update = None;
             }
         }
         if self.filmstrip_dock != prev_dock {

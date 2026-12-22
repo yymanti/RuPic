@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::i18n::Language;
 use crate::ui::filmstrip::DockSide;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,8 @@ pub struct AppConfig {
     pub custom_excluded_dirs: Vec<PathBuf>,
     pub wheel_switch_image: bool,
     pub enable_icc_color_mgmt: bool,
+    pub language: Language,
+    pub auto_check_updates: bool,
     pub startup_screen: StartupScreen,
     pub last_view: LastView,
     pub hidden_dirs: Vec<PathBuf>,
@@ -95,6 +98,8 @@ impl Default for AppConfig {
             custom_excluded_dirs: Vec::new(),
             wheel_switch_image: false,
             enable_icc_color_mgmt: true,
+            language: Language::System,
+            auto_check_updates: true,
             startup_screen: StartupScreen::Remember,
             last_view: LastView::Home,
             hidden_dirs: Vec::new(),
@@ -176,8 +181,13 @@ impl AppConfig {
             .custom_accent
             .map(|(r, g, b)| format!("{r},{g},{b}"))
             .unwrap_or_default();
+        let lang_str = match self.language {
+            Language::System => "system",
+            Language::ZhCn => "zh",
+            Language::EnUs => "en",
+        };
         let mut out = format!(
-            "filmstrip_dock={dock}\nrecursive_default={}\ngallery_layout={layout}\nsort_by={sort_str}\nthumb_size={:.1}\nshow_dir_tree={}\nhas_scanned_once={}\nfilter_small_images={}\nmin_image_edge={}\nmin_image_kb={}\nfilter_corrupt_images={}\navoid_network_and_cloud={}\nwheel_switch_image={}\nenable_icc_color_mgmt={}\nstartup_screen={startup_str}\nlast_view={last_view_str}\ntheme_mode={theme_str}\ncustom_accent={accent_str}\nlast_dir={last_dir}\n",
+            "filmstrip_dock={dock}\nrecursive_default={}\ngallery_layout={layout}\nsort_by={sort_str}\nthumb_size={:.1}\nshow_dir_tree={}\nhas_scanned_once={}\nfilter_small_images={}\nmin_image_edge={}\nmin_image_kb={}\nfilter_corrupt_images={}\navoid_network_and_cloud={}\nwheel_switch_image={}\nenable_icc_color_mgmt={}\nlanguage={lang_str}\nauto_check_updates={}\nstartup_screen={startup_str}\nlast_view={last_view_str}\ntheme_mode={theme_str}\ncustom_accent={accent_str}\nlast_dir={last_dir}\n",
             self.recursive_default,
             self.thumb_size,
             self.show_dir_tree,
@@ -189,6 +199,7 @@ impl AppConfig {
             self.avoid_network_and_cloud,
             self.wheel_switch_image,
             self.enable_icc_color_mgmt,
+            self.auto_check_updates,
         );
         for d in &self.custom_excluded_dirs {
             out.push_str("excluded_dir=");
@@ -288,6 +299,16 @@ impl AppConfig {
                 "enable_icc_color_mgmt" => {
                     cfg.enable_icc_color_mgmt = v.trim() != "false";
                 }
+                "language" => {
+                    cfg.language = match v.trim() {
+                        "zh" => Language::ZhCn,
+                        "en" => Language::EnUs,
+                        _ => Language::System,
+                    };
+                }
+                "auto_check_updates" => {
+                    cfg.auto_check_updates = v.trim() != "false";
+                }
                 "startup_screen" => {
                     cfg.startup_screen = match v.trim() {
                         "home" => StartupScreen::Home,
@@ -378,6 +399,8 @@ mod tests {
             custom_excluded_dirs: vec![PathBuf::from(r"D:\Cache")],
             wheel_switch_image: true,
             enable_icc_color_mgmt: false,
+            language: Language::EnUs,
+            auto_check_updates: false,
             startup_screen: StartupScreen::Remember,
             last_view: LastView::Folders,
             hidden_dirs: vec![PathBuf::from(r"C:\Secret")],
@@ -405,6 +428,8 @@ mod tests {
         assert!(!parsed.avoid_network_and_cloud);
         assert!(parsed.wheel_switch_image);
         assert!(!parsed.enable_icc_color_mgmt);
+        assert_eq!(parsed.language, Language::EnUs);
+        assert!(!parsed.auto_check_updates);
         assert_eq!(parsed.startup_screen, StartupScreen::Remember);
         assert_eq!(parsed.last_view, LastView::Folders);
         assert_eq!(parsed.hidden_dirs, vec![PathBuf::from(r"C:\Secret")]);

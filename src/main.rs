@@ -8,12 +8,14 @@ mod config;
 mod device_scanner;
 mod fonts;
 mod formats;
+mod i18n;
 mod image_loader;
 mod library_db;
-mod quicklook;
+mod rupic_space;
 mod scanner;
 mod thumb_disk_cache;
 mod ui;
+mod updater;
 mod win_shell;
 mod win_wic;
 
@@ -21,13 +23,13 @@ use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     let launch_mode = cli::parse_args(std::env::args().skip(1));
-    if matches!(launch_mode, cli::LaunchMode::QuickLookDaemon) {
-        quicklook::run_daemon();
+    if matches!(launch_mode, cli::LaunchMode::SpaceDaemon) {
+        rupic_space::run_daemon();
         return Ok(());
     }
     let is_viewer = matches!(launch_mode, cli::LaunchMode::File(_));
     let payload = match &launch_mode {
-        cli::LaunchMode::Empty | cli::LaunchMode::QuickLookDaemon => None,
+        cli::LaunchMode::Empty | cli::LaunchMode::SpaceDaemon => None,
         cli::LaunchMode::File(p) => Some(format!("file:{}", p.to_string_lossy())),
         cli::LaunchMode::Dir { path, recursive } => {
             Some(format!("dir:{}:{}", if *recursive { 1 } else { 0 }, path.to_string_lossy()))

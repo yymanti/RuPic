@@ -1,16 +1,16 @@
 use std::path::PathBuf;
 
-/// 启动模式：对应 PRD 中定义的三种打开方式
+/// 启动模式
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchMode {
     /// 从应用图标启动（无参数）
     Empty,
-    /// 双击/快捷键打开单个图片文件
+    /// 打开单个图片文件
     File(PathBuf),
-    /// 右键菜单打开文件夹（可选递归子文件夹）
+    /// 打开文件夹（可选递归子文件夹）
     Dir { path: PathBuf, recursive: bool },
-    /// QuickLook 风格全局空格键预览托盘守护进程
-    QuickLookDaemon,
+    /// RuPic Space 空格键预览托盘守护进程
+    SpaceDaemon,
 }
 
 /// 解析命令行参数（不含 argv[0]）
@@ -26,8 +26,8 @@ where
     let mut iter = args.into_iter().map(Into::into);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--quicklook" => {
-                return LaunchMode::QuickLookDaemon;
+            "--space" | "--quicklook" => {
+                return LaunchMode::SpaceDaemon;
             }
             "--dir" | "-d" => {
                 if let Some(p) = iter.next() {
@@ -94,7 +94,8 @@ mod tests {
     }
 
     #[test]
-    fn test_quicklook_flag() {
-        assert_eq!(parse_args(["--quicklook"]), LaunchMode::QuickLookDaemon);
+    fn test_space_flag() {
+        assert_eq!(parse_args(["--space"]), LaunchMode::SpaceDaemon);
+        assert_eq!(parse_args(["--quicklook"]), LaunchMode::SpaceDaemon);
     }
 }

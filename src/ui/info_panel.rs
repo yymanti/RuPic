@@ -2,6 +2,7 @@ use std::path::Path;
 
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 
+use crate::i18n;
 use crate::image_loader::DecodedImage;
 use crate::ui::theme::{self, HoverTipExt};
 
@@ -54,7 +55,7 @@ pub fn show_info_panel(
                         .parent()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
-                    ui.label(egui::RichText::new("路径").color(theme::text_muted()));
+                    ui.label(egui::RichText::new(i18n::t("路径", "Path")).color(theme::text_muted()));
                     ui.add(
                         egui::Label::new(&parent_str).truncate(),
                     )
@@ -62,49 +63,49 @@ pub fn show_info_panel(
                     ui.end_row();
 
                     if let Some(d) = img {
-                        ui.label(egui::RichText::new("格式").color(theme::text_muted()));
+                        ui.label(egui::RichText::new(i18n::t("格式", "Format")).color(theme::text_muted()));
                         ui.label(&d.format_name);
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("分辨率").color(theme::text_muted()));
+                        ui.label(egui::RichText::new(i18n::t("分辨率", "Dimensions")).color(theme::text_muted()));
                         ui.label(format!("{} × {}", d.width, d.height));
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("文件大小").color(theme::text_muted()));
+                        ui.label(egui::RichText::new(i18n::t("文件大小", "Size")).color(theme::text_muted()));
                         ui.label(theme::format_bytes(d.file_size));
                         ui.end_row();
 
                         if let Some(ref dt) = d.modified_display {
-                            ui.label(egui::RichText::new("日期").color(theme::text_muted()));
+                            ui.label(egui::RichText::new(i18n::t("日期", "Date")).color(theme::text_muted()));
                             ui.label(dt);
                             ui.end_row();
                         }
 
                         if d.page_count > 1 {
-                            ui.label(egui::RichText::new("TIFF 页数").color(theme::text_muted()));
+                            ui.label(egui::RichText::new(i18n::t("页数", "Pages")).color(theme::text_muted()));
                             ui.label(format!("{} / {}", d.current_page + 1, d.page_count));
                             ui.end_row();
                         }
 
                         if let Some(ref icc) = d.icc_profile {
-                            ui.label(egui::RichText::new("色彩空间").color(theme::text_muted()));
+                            ui.label(egui::RichText::new(i18n::t("色彩空间", "Color Space")).color(theme::text_muted()));
                             ui.add(egui::Label::new(icc).truncate())
                                 .on_hover_tip(icc);
                             ui.end_row();
                         }
 
                         if let Some(ref cam) = d.exif.camera {
-                            ui.label(egui::RichText::new("相机").color(theme::text_muted()));
+                            ui.label(egui::RichText::new(i18n::t("相机", "Camera")).color(theme::text_muted()));
                             ui.label(cam);
                             ui.end_row();
                         }
                         if let Some(ref exp) = d.exif.exposure {
-                            ui.label(egui::RichText::new("快门").color(theme::text_muted()));
+                            ui.label(egui::RichText::new(i18n::t("快门", "Shutter")).color(theme::text_muted()));
                             ui.label(exp);
                             ui.end_row();
                         }
                         if let Some(ref ap) = d.exif.aperture {
-                            ui.label(egui::RichText::new("光圈").color(theme::text_muted()));
+                            ui.label(egui::RichText::new(i18n::t("光圈", "Aperture")).color(theme::text_muted()));
                             ui.label(ap);
                             ui.end_row();
                         }
@@ -114,7 +115,7 @@ pub fn show_info_panel(
                             ui.end_row();
                         }
                         if let Some(ref fl) = d.exif.focal_length {
-                            ui.label(egui::RichText::new("焦距").color(theme::text_muted()));
+                            ui.label(egui::RichText::new(i18n::t("焦距", "Focal Length")).color(theme::text_muted()));
                             ui.label(fl);
                             ui.end_row();
                         }

@@ -37,7 +37,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式 (&D)"; GroupDescription: "快捷方式:"; Flags: unchecked
 Name: "contextmenu"; Description: "添加资源管理器右键菜单「在此处打开 RuPic」"; GroupDescription: "系统集成:"
-Name: "quicklook"; Description: "开机自启 QuickLook 空格键快速预览守护进程"; GroupDescription: "系统集成:"; Flags: unchecked
+Name: "space"; Description: "开机自启 RuPic Space 空格键快速预览"; GroupDescription: "系统集成:"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -84,8 +84,8 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\RuPic"; ValueType: string;
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\RuPic"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\RuPic\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --dir ""%1"""; Tasks: contextmenu
 
-; 可选：开机自启 QuickLook 空格键预览
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RuPicQuickLook"; ValueData: """{app}\{#MyAppExeName}"" --quicklook"; Tasks: quicklook; Flags: uninsdeletevalue
+; 可选：开机自启 RuPic Space
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RuPicSpace"; ValueData: """{app}\{#MyAppExeName}"" --space"; Tasks: space; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent

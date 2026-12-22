@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 
 use crate::config::{GalleryLayout, StartupScreen, ThemeMode};
+use crate::i18n::{self, Language};
 use crate::ui::filmstrip::DockSide;
 use crate::ui::icons;
 use crate::ui::theme::{self, HoverTipExt};
@@ -27,6 +28,10 @@ pub fn show_settings_panel(
     custom_excluded_dirs: &mut Vec<PathBuf>,
     wheel_switch_image: &mut bool,
     enable_icc_color_mgmt: &mut bool,
+    language: &mut Language,
+    auto_check_updates: &mut bool,
+    update_status_msg: &mut Option<String>,
+    on_check_update: &mut bool,
     hidden_dirs: &mut Vec<PathBuf>,
     status_msg: &mut Option<String>,
 ) -> bool {
@@ -54,7 +59,7 @@ pub fn show_settings_panel(
             // 自定义标题栏：无快捷键文字，右侧使用统一圆角矩形关闭图标
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("设置")
+                    egui::RichText::new(i18n::t("设置", "Settings"))
                         .size(15.0)
                         .strong()
                         .color(theme::text_primary()),
@@ -76,7 +81,33 @@ pub fn show_settings_panel(
                 .show(ui, |ui| {
 
             ui.label(
-                egui::RichText::new("默认打开界面")
+                egui::RichText::new(i18n::t("界面语言", "Language"))
+                    .size(12.5)
+                    .strong()
+                    .color(theme::text_primary()),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for (lang, label) in [
+                    (Language::System, i18n::t("跟随系统", "System")),
+                    (Language::ZhCn, "简体中文"),
+                    (Language::EnUs, "English"),
+                ] {
+                    let selected = *language == lang;
+                    if theme::pill_button(ui, label, selected).clicked() && !selected {
+                        *language = lang;
+                        i18n::set_language(lang);
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label(
+                egui::RichText::new(i18n::t("默认打开界面", "Startup Screen"))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
@@ -84,9 +115,9 @@ pub fn show_settings_panel(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for (scr, label) in [
-                    (StartupScreen::Remember, "无（记住上次）"),
-                    (StartupScreen::Home, "主界面"),
-                    (StartupScreen::Library, "图库界面"),
+                    (StartupScreen::Remember, i18n::t("记住上次", "Last View")),
+                    (StartupScreen::Home, i18n::t("主界面", "Home")),
+                    (StartupScreen::Library, i18n::t("图库界面", "Library")),
                 ] {
                     let selected = *startup_screen == scr;
                     if theme::pill_button(ui, label, selected).clicked() && !selected {
@@ -377,44 +408,121 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("空格键快速预览（QuickLook）")
+                egui::RichText::new("RuPic Space")
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
             );
             ui.add_space(4.0);
-            let ql_running = crate::quicklook::is_daemon_running();
+            let space_running = crate::rupic_space::is_daemon_running();
+            let conflicts = crate::rupic_space::detect_space_conflicts();
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("当前状态：")
+                    egui::RichText::new(i18n::t("当前状态：", "Status: "))
                         .size(11.5)
                         .color(theme::text_muted()),
                 );
-                if ql_running {
+                if space_running {
                     ui.label(
-                        egui::RichText::new("运行中（资源管理器按空格预览）")
+                        egui::RichText::new(i18n::t("运行中", "Running"))
                             .size(11.5)
                             .color(Color32::from_rgb(74, 222, 128)),
                     );
                 } else {
                     ui.label(
-                        egui::RichText::new("未运行")
+                        egui::RichText::new(i18n::t("未运行", "Stopped"))
                             .size(11.5)
                             .color(theme::text_muted()),
                     );
                 }
             });
+            if !conflicts.is_empty() {
+                let joined = conflicts.join(", ");
+                ui.label(
+                    egui::RichText::new(if i18n::is_english() {
+                        format!("Detected {joined}: image files only coexistence mode")
+                    } else {
+                        format!("检测到 {joined} 正在运行，已启用仅接管图片共存模式")
+                    })
+                    .size(11.0)
+                    .color(Color32::from_rgb(245, 158, 11)),
+                );
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if theme::pill_button(ui, "启动空格键预览", !ql_running).clicked() {
-                    match crate::quicklook::spawn_daemon() {
-                        Ok(()) => *status_msg = Some("已启动 QuickLook 托盘预览".to_owned()),
+                if theme::pill_button(
+                    ui,
+                    i18n::t("启动 RuPic Space", "Start RuPic Space"),
+                    !space_running,
+                )
+                .clicked()
+                {
+                    match crate::rupic_space::spawn_daemon() {
+                        Ok(()) => {
+                            *status_msg = Some(
+                                i18n::t("已启动 RuPic Space", "RuPic Space started").to_owned(),
+                            )
+                        }
                         Err(e) => *status_msg = Some(e),
                     }
                 }
-                if theme::pill_button(ui, "停止空格键预览", false).clicked() {
-                    crate::quicklook::stop_daemon();
-                    *status_msg = Some("已停止 QuickLook 预览".to_owned());
+                if theme::pill_button(
+                    ui,
+                    i18n::t("停止 RuPic Space", "Stop RuPic Space"),
+                    false,
+                )
+                .clicked()
+                {
+                    crate::rupic_space::stop_daemon();
+                    *status_msg =
+                        Some(i18n::t("已停止 RuPic Space", "RuPic Space stopped").to_owned());
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label(
+                egui::RichText::new(i18n::t("软件更新", "Updates"))
+                    .size(12.5)
+                    .strong()
+                    .color(theme::text_primary()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} v{}",
+                    i18n::t("当前版本：", "Current version: "),
+                    crate::updater::current_version()
+                ))
+                .size(11.5)
+                .color(theme::text_muted()),
+            );
+            if ui
+                .checkbox(
+                    auto_check_updates,
+                    i18n::t("启动时自动检查更新", "Check for updates on startup"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if theme::pill_button(
+                    ui,
+                    i18n::t("立即检查更新", "Check for Updates"),
+                    false,
+                )
+                .clicked()
+                {
+                    *on_check_update = true;
+                    *update_status_msg =
+                        Some(i18n::t("正在检查更新...", "Checking for updates...").to_owned());
+                }
+                if let Some(ref msg) = update_status_msg {
+                    ui.label(egui::RichText::new(msg).size(11.0).color(theme::accent()));
                 }
             });
 
