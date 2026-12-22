@@ -74,8 +74,13 @@ pub struct AppConfig {
     pub startup_screen: StartupScreen,
     pub last_view: LastView,
     pub hidden_dirs: Vec<PathBuf>,
+    pub ai_endpoint: String,
+    pub ai_model: String,
+    pub ai_api_key: String,
+    pub ai_auto_launch: bool,
     pub theme_mode: ThemeMode,
     pub custom_accent: Option<(u8, u8, u8)>,
+    pub custom_palette: Vec<(u8, u8, u8)>,
     pub last_dir: Option<PathBuf>,
     pub recent_paths: Vec<PathBuf>,
 }
@@ -103,8 +108,13 @@ impl Default for AppConfig {
             startup_screen: StartupScreen::Remember,
             last_view: LastView::Home,
             hidden_dirs: Vec::new(),
+            ai_endpoint: "http://127.0.0.1:8080/v1/chat/completions".to_owned(),
+            ai_model: "qwen3.5-VL-9b".to_owned(),
+            ai_api_key: "sk-local".to_owned(),
+            ai_auto_launch: true,
             theme_mode: ThemeMode::System,
             custom_accent: None,
+            custom_palette: Vec::new(),
             last_dir: None,
             recent_paths: Vec::new(),
         }
@@ -187,7 +197,7 @@ impl AppConfig {
             Language::EnUs => "en",
         };
         let mut out = format!(
-            "filmstrip_dock={dock}\nrecursive_default={}\ngallery_layout={layout}\nsort_by={sort_str}\nthumb_size={:.1}\nshow_dir_tree={}\nhas_scanned_once={}\nfilter_small_images={}\nmin_image_edge={}\nmin_image_kb={}\nfilter_corrupt_images={}\navoid_network_and_cloud={}\nwheel_switch_image={}\nenable_icc_color_mgmt={}\nlanguage={lang_str}\nauto_check_updates={}\nstartup_screen={startup_str}\nlast_view={last_view_str}\ntheme_mode={theme_str}\ncustom_accent={accent_str}\nlast_dir={last_dir}\n",
+            "filmstrip_dock={dock}\nrecursive_default={}\ngallery_layout={layout}\nsort_by={sort_str}\nthumb_size={:.1}\nshow_dir_tree={}\nhas_scanned_once={}\nfilter_small_images={}\nmin_image_edge={}\nmin_image_kb={}\nfilter_corrupt_images={}\navoid_network_and_cloud={}\nwheel_switch_image={}\nenable_icc_color_mgmt={}\nlanguage={lang_str}\nauto_check_updates={}\nstartup_screen={startup_str}\nlast_view={last_view_str}\nai_endpoint={}\nai_model={}\nai_api_key={}\nai_auto_launch={}\ntheme_mode={theme_str}\ncustom_accent={accent_str}\nlast_dir={last_dir}\n",
             self.recursive_default,
             self.thumb_size,
             self.show_dir_tree,
@@ -200,11 +210,18 @@ impl AppConfig {
             self.wheel_switch_image,
             self.enable_icc_color_mgmt,
             self.auto_check_updates,
+            self.ai_endpoint,
+            self.ai_model,
+            self.ai_api_key,
+            self.ai_auto_launch,
         );
         for d in &self.custom_excluded_dirs {
             out.push_str("excluded_dir=");
             out.push_str(&d.to_string_lossy());
             out.push('\n');
+        }
+        for &(r, g, b) in &self.custom_palette {
+            out.push_str(&format!("palette={r},{g},{b}\n"));
         }
         for d in &self.hidden_dirs {
             out.push_str("hidden_dir=");
@@ -323,6 +340,20 @@ impl AppConfig {
                         _ => LastView::Home,
                     };
                 }
+                "palette" => {
+                    let parts: Vec<&str> = v.trim().split(',').collect();
+                    if parts.len() == 3 {
+                        if let (Ok(r), Ok(g), Ok(b)) = (
+                            parts[0].trim().parse::<u8>(),
+                            parts[1].trim().parse::<u8>(),
+                            parts[2].trim().parse::<u8>(),
+                        ) {
+                            if !cfg.custom_palette.contains(&(r, g, b)) {
+                                cfg.custom_palette.push((r, g, b));
+                            }
+                        }
+                    }
+                }
                 "hidden_dir" => {
                     let s = v.trim();
                     if !s.is_empty() {
@@ -331,6 +362,24 @@ impl AppConfig {
                             cfg.hidden_dirs.push(p);
                         }
                     }
+                }
+                "ai_endpoint" => {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        cfg.ai_endpoint = s.to_owned();
+                    }
+                }
+                "ai_model" => {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        cfg.ai_model = s.to_owned();
+                    }
+                }
+                "ai_api_key" => {
+                    cfg.ai_api_key = v.trim().to_owned();
+                }
+                "ai_auto_launch" => {
+                    cfg.ai_auto_launch = v.trim() != "false";
                 }
                 "theme_mode" => {
                     cfg.theme_mode = match v.trim() {
@@ -404,8 +453,13 @@ mod tests {
             startup_screen: StartupScreen::Remember,
             last_view: LastView::Folders,
             hidden_dirs: vec![PathBuf::from(r"C:\Secret")],
+            ai_endpoint: "http://127.0.0.1:8080/v1/chat/completions".to_owned(),
+            ai_model: "qwen3.5-VL-9b".to_owned(),
+            ai_api_key: "sk-local".to_owned(),
+            ai_auto_launch: true,
             theme_mode: ThemeMode::Light,
             custom_accent: Some((168, 85, 247)),
+            custom_palette: vec![(12, 34, 56)],
             last_dir: None,
             recent_paths: vec![
                 PathBuf::from(r"C:\Photos\sample.png"),

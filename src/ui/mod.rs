@@ -1,8 +1,10 @@
+pub mod ai_window;
 pub mod browser;
 pub mod editor;
 pub mod filmstrip;
 pub mod icons;
 pub mod info_panel;
+pub mod markdown;
 pub mod settings_panel;
 pub mod theme;
 pub mod timeline;

@@ -303,16 +303,33 @@ impl HoverTipExt for egui::Response {
             if !text.is_empty() {
                 if let Some(pos) = self.ctx.input(|i| i.pointer.hover_pos()) {
                     let screen = self.ctx.screen_rect();
-                    let tip_pos = egui::pos2(
-                        pos.x.clamp(
-                            screen.left() + 60.0,
-                            (screen.right() - 60.0).max(screen.left() + 60.0),
-                        ),
-                        (pos.y - 12.0).max(screen.top() + 2.0),
-                    );
+                    let near_top = pos.y - 38.0 < screen.top();
+                    let (tip_pos, pivot) = if near_top {
+                        (
+                            egui::pos2(
+                                pos.x.clamp(
+                                    screen.left() + 60.0,
+                                    (screen.right() - 60.0).max(screen.left() + 60.0),
+                                ),
+                                (pos.y + 18.0).min(screen.bottom() - 20.0),
+                            ),
+                            egui::Align2::CENTER_TOP,
+                        )
+                    } else {
+                        (
+                            egui::pos2(
+                                pos.x.clamp(
+                                    screen.left() + 60.0,
+                                    (screen.right() - 60.0).max(screen.left() + 60.0),
+                                ),
+                                (pos.y - 12.0).max(screen.top() + 2.0),
+                            ),
+                            egui::Align2::CENTER_BOTTOM,
+                        )
+                    };
                     egui::Area::new(self.id.with("rupic_hover_tip"))
                         .fixed_pos(tip_pos)
-                        .pivot(egui::Align2::CENTER_BOTTOM)
+                        .pivot(pivot)
                         .order(egui::Order::Tooltip)
                         .fade_in(false)
                         .interactable(false)

@@ -28,7 +28,10 @@ impl Default for TimeFilter {
 #[derive(Default)]
 pub struct TimeTreeState {
     pub selected: TimeFilter,
+    pub locked_filter: Option<TimeFilter>,
+    pub scroll_to_target: Option<TimeFilter>,
     pub visible_day_label: String,
+    pub visible_ymd: Option<(i32, u32, u32)>,
     pub visible_filters: Vec<TimeFilter>,
     expanded_years: HashSet<i32>,
     expanded_months: HashSet<(i32, u32)>,
@@ -36,8 +39,9 @@ pub struct TimeTreeState {
 
 impl TimeTreeState {
     pub fn matches(&self, ts: i64) -> bool {
+        let filter = self.locked_filter.unwrap_or(TimeFilter::All);
         let (y, m, d) = ts_to_ymd(ts);
-        match self.selected {
+        match filter {
             TimeFilter::All => true,
             TimeFilter::Year(sy) => y == sy,
             TimeFilter::Month(sy, sm) => y == sy && m == sm,
@@ -58,6 +62,7 @@ impl TimeTreeState {
         let next = (cur + delta).clamp(0, max_idx) as usize;
         if self.visible_filters[next] != self.selected {
             self.selected = self.visible_filters[next];
+            self.scroll_to_target = Some(self.selected);
             return true;
         }
         false
@@ -73,6 +78,9 @@ pub struct TimelineAction {
     pub set_wallpaper: Option<PathBuf>,
     pub reveal_in_explorer: Option<PathBuf>,
     pub download_cloud: Option<PathBuf>,
+    pub ai_vision_single: Option<(PathBuf, usize)>,
+    pub ai_vision_batch: Option<(Vec<PathBuf>, usize)>,
+    pub show_properties: Option<PathBuf>,
     pub delete_path: Option<PathBuf>,
     pub delete_selected: bool,
     pub start_scan: bool,
@@ -183,6 +191,7 @@ pub fn show_timeline(
     search_query: &mut String,
     search_scope: &mut SearchScope,
     focus_search: &mut bool,
+    ai_providers: &[(usize, String)],
     time_tree: &mut TimeTreeState,
     scanner: &DeviceScanner,
     has_scanned_once: bool,
@@ -209,6 +218,9 @@ pub fn show_timeline(
         set_wallpaper: None,
         reveal_in_explorer: None,
         download_cloud: None,
+        ai_vision_single: None,
+        ai_vision_batch: None,
+        show_properties: None,
         delete_path: None,
         delete_selected: false,
         start_scan: false,
@@ -300,7 +312,7 @@ pub fn show_timeline(
             }
                 ui.horizontal(|ui| {
                     let view_resp = icons::view_mode_selector_button(ui, true)
-                        .on_hover_tip("切换视图");
+                        .on_hover_tip(crate::i18n::t("切换视图", "Switch View"));
                     let view_popup = ui.make_persistent_id("rupic_tl_side_view_popup");
                     if view_resp.clicked() {
                         ui.memory_mut(|m| m.toggle_popup(view_popup));
@@ -312,15 +324,15 @@ pub fn show_timeline(
                         egui::PopupCloseBehavior::CloseOnClick,
                         |ui| {
                             ui.set_min_width(110.0);
-                            let _ = ui.selectable_label(true, "时间线");
-                            if ui.selectable_label(false, "文件夹").clicked() {
+                            let _ = ui.selectable_label(true, crate::i18n::tr(crate::i18n::Tr::Timeline));
+                            if ui.selectable_label(false, crate::i18n::tr(crate::i18n::Tr::Folders)).clicked() {
                                 action.switch_to_folders = true;
                             }
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::sidebar_toggle_button(ui, false)
-                            .on_hover_tip("收起时间树")
+                            .on_hover_tip(crate::i18n::t("收起时间树", "Collapse Timeline"))
                             .clicked()
                         {
                             *show_sidebar = false;
@@ -416,19 +428,31 @@ pub fn show_timeline(
                             resp
                         };
 
-                        if draw_row(
+                        let all_resp = draw_row(
                             ui,
-                            "全部时间".to_owned(),
+                            crate::i18n::t("全部时间", "All Time").to_owned(),
                             records.len(),
                             0,
                             &[],
                             false,
                             time_tree.selected == TimeFilter::All,
-                        )
-                        .clicked()
-                        {
+                        );
+                        if all_resp.clicked() {
                             time_tree.selected = TimeFilter::All;
+                            time_tree.locked_filter = None;
+                            time_tree.scroll_to_target = Some(TimeFilter::All);
                             action.exit_embedded = true;
+                        }
+                        if time_tree.locked_filter.is_some() {
+                            all_resp.context_menu(|ui| {
+                                if ui
+                                    .button(crate::i18n::t("解锁范围", "Unlock Scope"))
+                                    .clicked()
+                                {
+                                    time_tree.locked_filter = None;
+                                    ui.close_menu();
+                                }
+                            });
                         }
 
                         let years: Vec<(i32, BTreeMap<u32, BTreeMap<u32, usize>>)> =
@@ -440,18 +464,26 @@ pub fn show_timeline(
                                 .values()
                                 .flat_map(|dm| dm.values())
                                 .sum();
-                            let y_sel = time_tree.selected == TimeFilter::Year(year);
-                            if draw_row(
+                            let y_filter = TimeFilter::Year(year);
+                            let y_sel = time_tree.selected == y_filter;
+                            let y_locked = time_tree.locked_filter == Some(y_filter);
+                            let y_label = if crate::i18n::is_english() {
+                                if y_locked { format!("{year} [Locked]") } else { format!("{year}") }
+                            } else if y_locked {
+                                format!("{year} 年 [锁]")
+                            } else {
+                                format!("{year} 年")
+                            };
+                            let y_resp = draw_row(
                                 ui,
-                                format!("{year} 年"),
+                                y_label,
                                 y_count,
                                 1,
                                 &[],
                                 y_last,
                                 y_sel,
-                            )
-                            .clicked()
-                            {
+                            );
+                            if y_resp.clicked() {
                                 if y_sel {
                                     if time_tree.expanded_years.contains(&year) {
                                         time_tree.expanded_years.remove(&year);
@@ -459,10 +491,43 @@ pub fn show_timeline(
                                         time_tree.expanded_years.insert(year);
                                     }
                                 } else {
-                                    time_tree.selected = TimeFilter::Year(year);
+                                    time_tree.selected = y_filter;
                                     time_tree.expanded_years.insert(year);
+                                    time_tree.scroll_to_target = Some(y_filter);
                                 }
                             }
+                            y_resp.context_menu(|ui| {
+                                if y_locked {
+                                    if ui
+                                        .button(crate::i18n::t("解锁范围", "Unlock Scope"))
+                                        .clicked()
+                                    {
+                                        time_tree.locked_filter = None;
+                                        ui.close_menu();
+                                    }
+                                } else {
+                                    if ui
+                                        .button(crate::i18n::t(
+                                            "锁定在当前范围",
+                                            "Lock to This Scope",
+                                        ))
+                                        .clicked()
+                                    {
+                                        time_tree.locked_filter = Some(y_filter);
+                                        time_tree.selected = y_filter;
+                                        time_tree.expanded_years.insert(year);
+                                        ui.close_menu();
+                                    }
+                                    if time_tree.locked_filter.is_some()
+                                        && ui
+                                            .button(crate::i18n::t("解锁范围", "Unlock Scope"))
+                                            .clicked()
+                                    {
+                                        time_tree.locked_filter = None;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
 
                             if !time_tree.expanded_years.contains(&year) {
                                 continue;
@@ -473,19 +538,27 @@ pub fn show_timeline(
                             for (mi, (month, days_map)) in months.into_iter().enumerate() {
                                 let m_last = mi + 1 == m_len;
                                 let m_count: usize = days_map.values().sum();
-                                let m_sel = time_tree.selected == TimeFilter::Month(year, month);
+                                let m_filter = TimeFilter::Month(year, month);
+                                let m_sel = time_tree.selected == m_filter;
+                                let m_locked = time_tree.locked_filter == Some(m_filter);
+                                let m_label = if crate::i18n::is_english() {
+                                    if m_locked { format!("{month:02} [Locked]") } else { format!("{month:02}") }
+                                } else if m_locked {
+                                    format!("{month:02} 月 [锁]")
+                                } else {
+                                    format!("{month:02} 月")
+                                };
                                 let m_anc = [!y_last];
-                                if draw_row(
+                                let m_resp = draw_row(
                                     ui,
-                                    format!("{month:02} 月"),
+                                    m_label,
                                     m_count,
                                     2,
                                     &m_anc,
                                     m_last,
                                     m_sel,
-                                )
-                                .clicked()
-                                {
+                                );
+                                if m_resp.clicked() {
                                     if m_sel {
                                         if time_tree.expanded_months.contains(&(year, month)) {
                                             time_tree.expanded_months.remove(&(year, month));
@@ -493,10 +566,44 @@ pub fn show_timeline(
                                             time_tree.expanded_months.insert((year, month));
                                         }
                                     } else {
-                                        time_tree.selected = TimeFilter::Month(year, month);
+                                        time_tree.selected = m_filter;
                                         time_tree.expanded_months.insert((year, month));
+                                        time_tree.scroll_to_target = Some(m_filter);
                                     }
                                 }
+                                m_resp.context_menu(|ui| {
+                                    if m_locked {
+                                        if ui
+                                            .button(crate::i18n::t("解锁范围", "Unlock Scope"))
+                                            .clicked()
+                                        {
+                                            time_tree.locked_filter = None;
+                                            ui.close_menu();
+                                        }
+                                    } else {
+                                        if ui
+                                            .button(crate::i18n::t(
+                                                "锁定在当前范围",
+                                                "Lock to This Scope",
+                                            ))
+                                            .clicked()
+                                        {
+                                            time_tree.locked_filter = Some(m_filter);
+                                            time_tree.selected = m_filter;
+                                            time_tree.expanded_years.insert(year);
+                                            time_tree.expanded_months.insert((year, month));
+                                            ui.close_menu();
+                                        }
+                                        if time_tree.locked_filter.is_some()
+                                            && ui
+                                                .button(crate::i18n::t("解锁范围", "Unlock Scope"))
+                                                .clicked()
+                                        {
+                                            time_tree.locked_filter = None;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
 
                                 if !time_tree.expanded_months.contains(&(year, month)) {
                                     continue;
@@ -505,23 +612,65 @@ pub fn show_timeline(
                                 let d_len = days.len();
                                 for (di, (day, d_count)) in days.into_iter().enumerate() {
                                     let d_last = di + 1 == d_len;
-                                    let d_sel =
-                                        time_tree.selected == TimeFilter::Day(year, month, day);
+                                    let d_filter = TimeFilter::Day(year, month, day);
+                                    let d_sel = time_tree.selected == d_filter;
+                                    let d_locked = time_tree.locked_filter == Some(d_filter);
+                                    let d_label = if crate::i18n::is_english() {
+                                        if d_locked { format!("{day:02} [Locked]") } else { format!("{day:02}") }
+                                    } else if d_locked {
+                                        format!("{day:02} 日 [锁]")
+                                    } else {
+                                        format!("{day:02} 日")
+                                    };
                                     let d_anc = [!y_last, !m_last];
-                            if draw_row(
-                                ui,
-                                format!("{day:02} 日"),
-                                d_count,
-                                3,
-                                &d_anc,
-                                d_last,
-                                d_sel,
-                            )
-                            .clicked()
-                            {
-                                time_tree.selected = TimeFilter::Day(year, month, day);
-                            }
-                        }
+                                    let d_resp = draw_row(
+                                        ui,
+                                        d_label,
+                                        d_count,
+                                        3,
+                                        &d_anc,
+                                        d_last,
+                                        d_sel,
+                                    );
+                                    if d_resp.clicked() {
+                                        time_tree.selected = d_filter;
+                                        time_tree.scroll_to_target = Some(d_filter);
+                                    }
+                                    d_resp.context_menu(|ui| {
+                                        if d_locked {
+                                            if ui
+                                                .button(crate::i18n::t("解锁范围", "Unlock Scope"))
+                                                .clicked()
+                                            {
+                                                time_tree.locked_filter = None;
+                                                ui.close_menu();
+                                            }
+                                        } else {
+                                            if ui
+                                                .button(crate::i18n::t(
+                                                    "锁定在当前范围",
+                                                    "Lock to This Scope",
+                                                ))
+                                                .clicked()
+                                            {
+                                                time_tree.locked_filter = Some(d_filter);
+                                                time_tree.selected = d_filter;
+                                                ui.close_menu();
+                                            }
+                                            if time_tree.locked_filter.is_some()
+                                                && ui
+                                                    .button(crate::i18n::t(
+                                                        "解锁范围",
+                                                        "Unlock Scope",
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                time_tree.locked_filter = None;
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                }
                     }
                 }
             });
@@ -539,7 +688,7 @@ pub fn show_timeline(
             ui.horizontal(|ui| {
                 if !*show_sidebar {
                     if icons::sidebar_toggle_button(ui, false)
-                        .on_hover_tip("展开时间树")
+                        .on_hover_tip(crate::i18n::t("展开时间树", "Expand Timeline"))
                         .clicked()
                     {
                         *show_sidebar = true;
@@ -549,54 +698,153 @@ pub fn show_timeline(
                 }
 
                 if embedded_viewer {
-                    if theme::pill_button(ui, "< 返回图库", false)
-                        .on_hover_tip("返回时间线图库 (Esc / Backspace)")
+                    if theme::pill_button(ui, crate::i18n::tr(crate::i18n::Tr::BackToLibrary), false)
+                        .on_hover_tip(crate::i18n::t("返回时间线图库 (Esc / Backspace)", "Back to timeline (Esc / Backspace)"))
                         .clicked()
                     {
                         action.exit_embedded = true;
                     }
                 } else if running {
-                    if theme::pill_button(ui, if paused { "继续" } else { "暂停" }, true).clicked()
+                    if theme::pill_button(
+                        ui,
+                        if paused {
+                            crate::i18n::t("继续", "Resume")
+                        } else {
+                            crate::i18n::t("暂停", "Pause")
+                        },
+                        true,
+                    )
+                    .clicked()
                     {
                         action.toggle_pause = true;
                     }
                     ui.add(egui::Spinner::new().size(13.0));
                     ui.label(
-                        egui::RichText::new(format!("扫描中... 已发现 {found} 张"))
+                        egui::RichText::new(if crate::i18n::is_english() {
+                            format!("Scanning... {found} found")
+                        } else {
+                            format!("扫描中... 已发现 {found} 张")
+                        })
                             .size(11.5)
                             .color(theme::text_muted()),
                     );
                     ctx.request_repaint_after(std::time::Duration::from_millis(400));
                 } else if !has_scanned_once {
-                    if theme::pill_button(ui, "全设备扫描", false).clicked() {
+                    if theme::pill_button(
+                        ui,
+                        crate::i18n::t("全设备扫描", "Scan Device"),
+                        false,
+                    )
+                    .clicked()
+                    {
                         action.start_scan = true;
                     }
-                } else if !time_tree.visible_day_label.is_empty() {
+                } else if let Some((y, m, d)) = time_tree.visible_ymd {
+                    let y_lbl = format!("{y:04}");
+                    let m_lbl = format!("{m:02}");
+                    let d_lbl = format!("{d:02}");
+                    let y_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&y_lbl)
+                                .size(12.0)
+                                .color(theme::text_muted()),
+                        )
+                        .selectable(false)
+                        .sense(Sense::click()),
+                    );
+                    if y_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if y_resp.clicked() {
+                        time_tree.selected = TimeFilter::Year(y);
+                        time_tree.expanded_years.insert(y);
+                        time_tree.scroll_to_target = Some(TimeFilter::Year(y));
+                        if matches!(
+                            time_tree.locked_filter,
+                            Some(TimeFilter::Month(_, _)) | Some(TimeFilter::Day(_, _, _))
+                        ) {
+                            time_tree.locked_filter = Some(TimeFilter::Year(y));
+                        }
+                    }
                     ui.label(
-                        egui::RichText::new(&time_tree.visible_day_label)
+                        egui::RichText::new("/")
                             .size(12.0)
                             .color(theme::text_muted()),
                     );
+                    let m_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&m_lbl)
+                                .size(12.0)
+                                .color(theme::text_muted()),
+                        )
+                        .selectable(false)
+                        .sense(Sense::click()),
+                    );
+                    if m_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if m_resp.clicked() {
+                        time_tree.selected = TimeFilter::Month(y, m);
+                        time_tree.expanded_years.insert(y);
+                        time_tree.expanded_months.insert((y, m));
+                        time_tree.scroll_to_target = Some(TimeFilter::Month(y, m));
+                        if matches!(time_tree.locked_filter, Some(TimeFilter::Day(_, _, _))) {
+                            time_tree.locked_filter = Some(TimeFilter::Month(y, m));
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new("/")
+                            .size(12.0)
+                            .color(theme::text_muted()),
+                    );
+                    let d_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&d_lbl)
+                                .size(12.0)
+                                .color(theme::text_muted()),
+                        )
+                        .selectable(false)
+                        .sense(Sense::click()),
+                    );
+                    if d_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if d_resp.clicked() {
+                        time_tree.selected = TimeFilter::Day(y, m, d);
+                        time_tree.scroll_to_target = Some(TimeFilter::Day(y, m, d));
+                    }
+                    if time_tree.locked_filter.is_some() {
+                        ui.add_space(6.0);
+                        if theme::pill_button(
+                            ui,
+                            crate::i18n::t("解锁范围 ×", "Unlock ×"),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            time_tree.locked_filter = None;
+                        }
+                    }
                 }
 
                 // 右侧：大图模式下显示 [编辑] [信息]；图库模式下显示 [↻] [布局]
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if embedded_viewer {
                         if icons::info_button(ui, show_info)
-                            .on_hover_tip("图片信息 (I)")
+                            .on_hover_tip(crate::i18n::t("图片信息 (I)", "Image Info (I)"))
                             .clicked()
                         {
                             action.toggle_info = true;
                         }
                         if icons::edit_button(ui, edit_active)
-                            .on_hover_tip("编辑图片")
+                            .on_hover_tip(crate::i18n::t("编辑图片", "Edit Image"))
                             .clicked()
                         {
                             action.toggle_edit = true;
                         }
                     } else {
                         let layout_resp =
-                            icons::layout_selector_button(ui, *layout).on_hover_tip("切换布局");
+                            icons::layout_selector_button(ui, *layout).on_hover_tip(crate::i18n::t("切换布局", "Switch Layout"));
                         let popup_id = ui.make_persistent_id("rupic_tl_layout_popup");
                         if layout_resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(popup_id));
@@ -609,14 +857,14 @@ pub fn show_timeline(
                             |ui| {
                                 ui.set_min_width(110.0);
                                 if ui
-                                    .selectable_label(*layout == GalleryLayout::Grid, "网格")
+                                    .selectable_label(*layout == GalleryLayout::Grid, crate::i18n::tr(crate::i18n::Tr::Grid))
                                     .clicked()
                                 {
                                     *layout = GalleryLayout::Grid;
                                     action.config_changed = true;
                                 }
                                 if ui
-                                    .selectable_label(*layout == GalleryLayout::Masonry, "瀑布流")
+                                    .selectable_label(*layout == GalleryLayout::Masonry, crate::i18n::tr(crate::i18n::Tr::Masonry))
                                     .clicked()
                                 {
                                     *layout = GalleryLayout::Masonry;
@@ -628,9 +876,9 @@ pub fn show_timeline(
                         ui.add_space(4.0);
                         let scope_resp = icons::search_scope_button(ui).on_hover_tip(
                             if *search_scope == SearchScope::CurrentFolder {
-                                "搜索范围：当前时间段"
+                                crate::i18n::t("搜索范围：当前时间段", "Scope: Current range")
                             } else {
-                                "搜索范围：整个图库"
+                                crate::i18n::t("搜索范围：整个图库", "Scope: Whole library")
                             },
                         );
                         let scope_popup = ui.make_persistent_id("rupic_tl_search_scope_popup");
@@ -647,7 +895,7 @@ pub fn show_timeline(
                                 if ui
                                     .selectable_label(
                                         *search_scope == SearchScope::CurrentFolder,
-                                        "当前范围",
+                                        crate::i18n::t("当前范围", "Current Scope"),
                                     )
                                     .clicked()
                                 {
@@ -656,7 +904,7 @@ pub fn show_timeline(
                                 if ui
                                     .selectable_label(
                                         *search_scope == SearchScope::WholeLibrary,
-                                        "整个图库",
+                                        crate::i18n::t("整个图库", "Whole Library"),
                                     )
                                     .clicked()
                                 {
@@ -664,13 +912,18 @@ pub fn show_timeline(
                                 }
                             },
                         );
-                        if !search_query.is_empty() && ui.small_button("×").on_hover_tip("清除搜索").clicked() {
+                        if !search_query.is_empty()
+                            && ui
+                                .small_button("×")
+                                .on_hover_tip(crate::i18n::t("清除搜索", "Clear"))
+                                .clicked()
+                        {
                             search_query.clear();
                         }
                         let hint = if *search_scope == SearchScope::CurrentFolder {
-                            "搜当前范围"
+                            crate::i18n::t("搜当前范围", "Search scope")
                         } else {
-                            "搜整个图库"
+                            crate::i18n::t("搜整个图库", "Search library")
                         };
                         let search_resp = ui.add(
                             egui::TextEdit::singleline(search_query)
@@ -843,12 +1096,12 @@ pub fn show_timeline(
 
                 // 后续图库在右侧剩余区域内渲染
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(gallery_rect), |ui| {
-                    render_timeline_gallery(ui, ctx, records, selected_paths, downloading_files, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
+                    render_timeline_gallery(ui, ctx, records, selected_paths, downloading_files, ai_providers, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
                 });
                 return;
             }
 
-            render_timeline_gallery(ui, ctx, records, selected_paths, downloading_files, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
+            render_timeline_gallery(ui, ctx, records, selected_paths, downloading_files, ai_providers, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
         });
 
     action
@@ -861,6 +1114,7 @@ fn render_timeline_gallery(
     records: &[PhotoRecord],
     selected_paths: &HashSet<PathBuf>,
     downloading_files: &HashMap<PathBuf, f32>,
+    ai_providers: &[(usize, String)],
     time_tree: &mut TimeTreeState,
     layout: &mut GalleryLayout,
     thumb_size: &mut f32,
@@ -890,16 +1144,16 @@ fn render_timeline_gallery(
                     ui.add_space(ui.available_height() * 0.36);
                     ui.label(
                         egui::RichText::new(if records.is_empty() {
-                            "时间线图库为空，点击下方按钮扫描设备建立图片库"
+                            crate::i18n::t("时间线图库为空，点击下方按钮扫描设备建立图片库", "Library is empty. Click below to scan your device.")
                         } else {
-                            "该时间段内没有图片"
+                            crate::i18n::t("该时间段内没有图片", "No images in this period")
                         })
                         .size(13.5)
                         .color(theme::text_muted()),
                     );
                     if records.is_empty() && !running {
                         ui.add_space(12.0);
-                        if theme::pill_button(ui, "  全设备扫描  ", true).clicked() {
+                        if theme::pill_button(ui, crate::i18n::t("  全设备扫描  ", "  Scan Device  "), true).clicked() {
                             action.start_scan = true;
                         }
                     }
@@ -907,17 +1161,17 @@ fn render_timeline_gallery(
                 return;
             }
 
-            let mut groups: Vec<(String, Vec<&PhotoRecord>)> = Vec::new();
+            let mut groups: Vec<((i32, u32, u32), String, Vec<&PhotoRecord>)> = Vec::new();
             for rec in filtered {
                 let (y, m, d) = ts_to_ymd(rec.taken_ts);
-                let day = format!("{y:04} 年 {m:02} 月 {d:02} 日");
+                let day = format!("{y:04} / {m:02} / {d:02}");
                 if let Some(last) = groups.last_mut() {
-                    if last.0 == day {
-                        last.1.push(rec);
+                    if last.0 == (y, m, d) {
+                        last.2.push(rec);
                         continue;
                     }
                 }
-                groups.push((day, vec![rec]));
+                groups.push(((y, m, d), day, vec![rec]));
             }
 
             let spacing = 8.0_f32;
@@ -931,22 +1185,37 @@ fn render_timeline_gallery(
             let mut pending = false;
 
             time_tree.visible_day_label.clear();
+            time_tree.visible_ymd = None;
             egui::ScrollArea::vertical()
                 .id_salt("rupic_timeline_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for (gi, (day_label, items)) in groups.into_iter().enumerate() {
+                    for (gi, (ymd, day_label, items)) in groups.into_iter().enumerate() {
                         if gi > 0 {
                             ui.add_space(22.0);
                         } else {
                             ui.add_space(6.0);
                         }
-                        ui.label(
+                        let hdr_resp = ui.label(
                             egui::RichText::new(format!("{day_label}  ({})", items.len()))
                                 .size(13.0)
                                 .strong()
                                 .color(theme::text_primary()),
                         );
+                        if let Some(target) = time_tree.scroll_to_target {
+                            let matched = match target {
+                                TimeFilter::All => gi == 0,
+                                TimeFilter::Year(sy) => ymd.0 == sy,
+                                TimeFilter::Month(sy, sm) => ymd.0 == sy && ymd.1 == sm,
+                                TimeFilter::Day(sy, sm, sd) => {
+                                    ymd.0 == sy && ymd.1 == sm && ymd.2 == sd
+                                }
+                            };
+                            if matched {
+                                hdr_resp.scroll_to_me(Some(egui::Align::TOP));
+                                time_tree.scroll_to_target = None;
+                            }
+                        }
                         ui.add_space(10.0);
 
                         let (group_h, rel_rects) = match *layout {
@@ -999,6 +1268,7 @@ fn render_timeline_gallery(
                             && grect.bottom() > clip.top() + 8.0
                         {
                             time_tree.visible_day_label = day_label.clone();
+                            time_tree.visible_ymd = Some(ymd);
                         }
                         if grect.bottom() < clip.top() - 80.0
                             || grect.top() > clip.bottom() + 80.0
@@ -1159,34 +1429,93 @@ fn render_timeline_gallery(
                                         action.delete_selected = true;
                                         ui.close_menu();
                                     }
+                                    if ai_providers.len() == 1 {
+                                        let (idx, ref name) = ai_providers[0];
+                                        if ui
+                                            .button(format!(
+                                                "调用 AI 批量处理：{name} ({})",
+                                                selected_paths.len()
+                                            ))
+                                            .clicked()
+                                        {
+                                            let batch: Vec<PathBuf> = records
+                                                .iter()
+                                                .filter(|r| selected_paths.contains(&r.path))
+                                                .map(|r| r.path.clone())
+                                                .collect();
+                                            action.ai_vision_batch = Some((batch, idx));
+                                            ui.close_menu();
+                                        }
+                                    } else if ai_providers.len() > 1 {
+                                        ui.menu_button(
+                                            format!("调用 AI 批量处理 ({})", selected_paths.len()),
+                                            |ui| {
+                                                for (idx, name) in ai_providers {
+                                                    if ui.button(name).clicked() {
+                                                        let batch: Vec<PathBuf> = records
+                                                            .iter()
+                                                            .filter(|r| {
+                                                                selected_paths.contains(&r.path)
+                                                            })
+                                                            .map(|r| r.path.clone())
+                                                            .collect();
+                                                        action.ai_vision_batch =
+                                                            Some((batch, *idx));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
                                     ui.separator();
                                 }
-                                if ui.button("在新窗口中打开").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::OpenNewWindow)).clicked() {
                                     action.open_new_window = Some(rec.path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("复制图片").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::CopyImage)).clicked() {
                                     action.copy_image = Some(rec.path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("复制图片路径").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::CopyImagePath)).clicked() {
                                     ctx.copy_text(rec.path.to_string_lossy().into_owned());
                                     ui.close_menu();
                                 }
-                                if ui.button("在资源管理器中定位").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::RevealInExplorer)).clicked() {
                                     action.reveal_in_explorer = Some(rec.path.clone());
                                     ui.close_menu();
                                 }
-                                if is_cloud && ui.button("从云端下载此图片").clicked() {
+                                if is_cloud && ui.button(crate::i18n::tr(crate::i18n::Tr::DownloadCloud)).clicked() {
                                     action.download_cloud = Some(rec.path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("设为壁纸").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::SetWallpaper)).clicked() {
                                     action.set_wallpaper = Some(rec.path.clone());
                                     ui.close_menu();
                                 }
+                                if ai_providers.len() == 1 {
+                                    let (idx, ref name) = ai_providers[0];
+                                    if ui.button(format!("调用 AI 模型：{name}")).clicked() {
+                                        action.ai_vision_single = Some((rec.path.clone(), idx));
+                                        ui.close_menu();
+                                    }
+                                } else if ai_providers.len() > 1 {
+                                    ui.menu_button(crate::i18n::tr(crate::i18n::Tr::CallAiModel), |ui| {
+                                        for (idx, name) in ai_providers {
+                                            if ui.button(name).clicked() {
+                                                action.ai_vision_single =
+                                                    Some((rec.path.clone(), *idx));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                }
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::Properties)).clicked() {
+                                    action.show_properties = Some(rec.path.clone());
+                                    ui.close_menu();
+                                }
                                 ui.separator();
-                                if ui.button("删除至回收站").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::DeleteToRecycle)).clicked() {
                                     action.delete_path = Some(rec.path.clone());
                                     ui.close_menu();
                                 }

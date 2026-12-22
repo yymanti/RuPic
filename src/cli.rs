@@ -9,8 +9,6 @@ pub enum LaunchMode {
     File(PathBuf),
     /// 打开文件夹（可选递归子文件夹）
     Dir { path: PathBuf, recursive: bool },
-    /// RuPic Space 空格键预览托盘守护进程
-    SpaceDaemon,
 }
 
 /// 解析命令行参数（不含 argv[0]）
@@ -26,9 +24,6 @@ where
     let mut iter = args.into_iter().map(Into::into);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--space" | "--quicklook" => {
-                return LaunchMode::SpaceDaemon;
-            }
             "--dir" | "-d" => {
                 if let Some(p) = iter.next() {
                     dir_arg = Some(PathBuf::from(p));
@@ -91,11 +86,5 @@ mod tests {
                 recursive: true,
             }
         );
-    }
-
-    #[test]
-    fn test_space_flag() {
-        assert_eq!(parse_args(["--space"]), LaunchMode::SpaceDaemon);
-        assert_eq!(parse_args(["--quicklook"]), LaunchMode::SpaceDaemon);
     }
 }

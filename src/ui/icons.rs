@@ -205,7 +205,19 @@ pub fn paint_cloud_badge(p: &egui::Painter, top_right: Pos2) {
 
 /// 矢量「视图切换」下拉按钮：[日历 时间线 ▾] / [叠放文件夹 文件夹 ▾]
 pub fn view_mode_selector_button(ui: &mut egui::Ui, is_timeline: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(84.0, 26.0), Sense::click());
+    let label = if is_timeline {
+        crate::i18n::tr(crate::i18n::Tr::Timeline)
+    } else {
+        crate::i18n::tr(crate::i18n::Tr::Folders)
+    };
+    let font_id = egui::FontId::proportional(11.5);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let btn_w = (26.0 + text_w + 22.0).max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 26.0), Sense::click());
     let bg = if resp.hovered() {
         theme::bg_pill_hover()
     } else {
@@ -279,8 +291,8 @@ pub fn view_mode_selector_button(ui: &mut egui::Ui, is_timeline: bool) -> egui::
     p.text(
         Pos2::new(rect.left() + 26.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        if is_timeline { "时间线" } else { "文件夹" },
-        egui::FontId::proportional(11.5),
+        label,
+        font_id,
         fg,
     );
     let tx = rect.right() - 10.0;
@@ -367,7 +379,15 @@ pub fn sidebar_toggle_button(ui: &mut egui::Ui, active: bool) -> egui::Response 
 
 /// 矢量「布局选择」下拉按钮：[布局图标] 布局 ▾
 pub fn layout_selector_button(ui: &mut egui::Ui, layout: GalleryLayout) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(72.0, 26.0), Sense::click());
+    let label = crate::i18n::tr(crate::i18n::Tr::Layout);
+    let font_id = egui::FontId::proportional(11.5);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let btn_w = (26.0 + text_w + 22.0).max(72.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 26.0), Sense::click());
     let bg = if resp.hovered() {
         theme::bg_pill_hover()
     } else {
@@ -420,8 +440,8 @@ pub fn layout_selector_button(ui: &mut egui::Ui, layout: GalleryLayout) -> egui:
     p.text(
         Pos2::new(rect.left() + 26.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        "布局",
-        egui::FontId::proportional(11.5),
+        label,
+        font_id,
         fg,
     );
     let tx = rect.right() - 10.0;
@@ -440,7 +460,15 @@ pub fn layout_selector_button(ui: &mut egui::Ui, layout: GalleryLayout) -> egui:
 
 /// 矢量「排序选择」下拉按钮：[⇅] 排序 ▾
 pub fn sort_selector_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(72.0, 26.0), Sense::click());
+    let label = crate::i18n::tr(crate::i18n::Tr::Sort);
+    let font_id = egui::FontId::proportional(11.5);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let btn_w = (26.0 + text_w + 22.0).max(72.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 26.0), Sense::click());
     let bg = if resp.hovered() {
         theme::bg_pill_hover()
     } else {
@@ -475,8 +503,8 @@ pub fn sort_selector_button(ui: &mut egui::Ui) -> egui::Response {
     p.text(
         Pos2::new(rect.left() + 26.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        "排序",
-        egui::FontId::proportional(11.5),
+        label,
+        font_id,
         fg,
     );
     let tx = rect.right() - 10.0;

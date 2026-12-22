@@ -250,8 +250,58 @@ impl DeviceScanner {
     }
 }
 
+static LIBRARY_DIRTY: AtomicBool = AtomicBool::new(false);
+static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_library_dirty() -> bool {
+    LIBRARY_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn is_path_excluded(path: &Path, custom_excluded_lower: &[String]) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            if let Some(name) = os.to_str() {
+                let lower = name.to_ascii_lowercase();
+                if EXCLUDED_DIRS.contains(&lower.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    if !custom_excluded_lower.is_empty() {
+        let path_lower = path.to_string_lossy().to_ascii_lowercase();
+        if custom_excluded_lower
+            .iter()
+            .any(|ex| path_lower == *ex || path_lower.starts_with(&format!("{ex}\\")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 启动所有固定盘符的轻量文件系统监听（全局仅启动一次）
+pub fn ensure_watchers_started(opts: ScanOptions) {
+    if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    for drive in win_shell::list_fixed_drives() {
+        start_watcher(drive, opts.clone());
+    }
+}
+
 /// 启动轻量文件系统监听线程，增量更新 SQLite 图库
 pub fn start_watcher(dir: PathBuf, opts: ScanOptions) {
+    let custom_excluded_lower: Vec<String> = opts
+        .custom_excluded_dirs
+        .iter()
+        .map(|p| {
+            p.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
     thread::spawn(move || {
         use notify::{EventKind, RecursiveMode, Watcher};
         let (tx, rx) = std::sync::mpsc::channel();
@@ -270,14 +320,25 @@ pub fn start_watcher(dir: PathBuf, opts: ScanOptions) {
         };
         while let Ok(ev) = rx.recv() {
             for p in ev.paths {
-                if !scanner::is_supported_image(&p) {
+                if is_path_excluded(&p, &custom_excluded_lower)
+                    || !scanner::is_supported_image(&p)
+                {
                     continue;
                 }
                 match ev.kind {
-                    EventKind::Remove(_) => db.remove_path(&p),
+                    EventKind::Remove(_) => {
+                        db.remove_path(&p);
+                        LIBRARY_DIRTY.store(true, Ordering::Release);
+                    }
                     EventKind::Create(_) | EventKind::Modify(_) => {
-                        if let Some(rec) = build_record(p, &opts) {
-                            let _ = db.upsert_batch(&[rec]);
+                        if p.is_file() {
+                            if let Some(rec) = build_record(p, &opts) {
+                                let _ = db.upsert_batch(&[rec]);
+                                LIBRARY_DIRTY.store(true, Ordering::Release);
+                            }
+                        } else {
+                            db.remove_path(&p);
+                            LIBRARY_DIRTY.store(true, Ordering::Release);
                         }
                     }
                     _ => {}
@@ -285,4 +346,26 @@ pub fn start_watcher(dir: PathBuf, opts: ScanOptions) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_path_excluded_and_dirty_flag() {
+        assert!(is_path_excluded(Path::new(r"C:\Windows\System32\a.jpg"), &[]));
+        assert!(is_path_excluded(Path::new(r"D:\proj\node_modules\x.png"), &[]));
+        assert!(is_path_excluded(
+            Path::new(r"D:\Secret\a.jpg"),
+            &[r"d:\secret".to_owned()]
+        ));
+        assert!(!is_path_excluded(Path::new(r"D:\Photos\2025\a.jpg"), &[]));
+
+        LIBRARY_DIRTY.store(false, Ordering::SeqCst);
+        assert!(!take_library_dirty());
+        LIBRARY_DIRTY.store(true, Ordering::SeqCst);
+        assert!(take_library_dirty());
+        assert!(!take_library_dirty());
+    }
 }

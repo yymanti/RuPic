@@ -49,9 +49,11 @@ pub struct ImageCache {
     thumb_order: VecDeque<PathBuf>,
     max_thumbs: usize,
     thumb_inflight: HashSet<PathBuf>,
+    thumb_skipped: HashSet<PathBuf>,
 
     dims_entries: HashMap<PathBuf, (u32, u32)>,
     dims_inflight: HashSet<PathBuf>,
+    dims_skipped: HashSet<PathBuf>,
 }
 
 impl ImageCache {
@@ -153,8 +155,10 @@ impl ImageCache {
             thumb_order: VecDeque::new(),
             max_thumbs,
             thumb_inflight: HashSet::new(),
+            thumb_skipped: HashSet::new(),
             dims_entries: HashMap::new(),
             dims_inflight: HashSet::new(),
+            dims_skipped: HashSet::new(),
         }
     }
 
@@ -201,10 +205,16 @@ impl ImageCache {
                 }
                 DecodeEvent::ThumbReady { path, result } => {
                     self.thumb_inflight.remove(&path);
-                    if let Ok(data) = result {
-                        self.thumb_entries.insert(path.clone(), data);
-                        self.touch_thumb(&path);
-                        self.evict_thumb();
+                    match result {
+                        Ok(data) => {
+                            self.thumb_skipped.remove(&path);
+                            self.thumb_entries.insert(path.clone(), data);
+                            self.touch_thumb(&path);
+                            self.evict_thumb();
+                        }
+                        Err(_) => {
+                            self.thumb_skipped.insert(path);
+                        }
                     }
                 }
                 DecodeEvent::DimsReady { path, dims } => {
@@ -242,7 +252,7 @@ impl ImageCache {
             self.touch_thumb(path);
             return;
         }
-        if self.thumb_inflight.contains(path) {
+        if self.thumb_inflight.contains(path) || self.thumb_skipped.contains(path) {
             return;
         }
         let p = path.to_path_buf();
@@ -251,7 +261,10 @@ impl ImageCache {
     }
 
     pub fn request_dimensions(&mut self, path: &Path) {
-        if self.dims_entries.contains_key(path) || self.dims_inflight.contains(path) {
+        if self.dims_entries.contains_key(path)
+            || self.dims_inflight.contains(path)
+            || self.dims_skipped.contains(path)
+        {
             return;
         }
         let p = path.to_path_buf();
@@ -260,9 +273,12 @@ impl ImageCache {
     }
 
     pub fn invalidate_path(&mut self, path: &Path) {
+        crate::win_shell::invalidate_cloud_cache(path);
         self.thumb_inflight.remove(path);
+        self.thumb_skipped.remove(path);
         self.thumb_entries.remove(path);
         self.dims_inflight.remove(path);
+        self.dims_skipped.remove(path);
         self.dims_entries.remove(path);
         self.full_inflight.retain(|k| k.path != path);
         self.full_errors.retain(|k, _| k.path != path);

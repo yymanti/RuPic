@@ -79,6 +79,9 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 }
 
 pub fn parse_release_json(json: &str, current: &str) -> UpdateCheckResult {
+    if json == "__NO_RELEASE__" {
+        return UpdateCheckResult::UpToDate;
+    }
     let Some(tag) = extract_json_string(json, "tag_name") else {
         return UpdateCheckResult::Failed("Invalid response".to_owned());
     };
@@ -232,7 +235,7 @@ fn fetch_latest_release_json() -> Result<String, String> {
     }
     let _req_guard = HandleGuard(request);
 
-    let headers = to_wide("Accept: application/vnd.github+json\r\n");
+    let headers = to_wide("User-Agent: RuPic-Updater/1.0\r\nAccept: application/vnd.github+json\r\n");
     let sent = unsafe {
         WinHttpSendRequest(
             request,
@@ -249,6 +252,44 @@ fn fetch_latest_release_json() -> Result<String, String> {
     }
     if unsafe { WinHttpReceiveResponse(request, ptr::null_mut()) } == 0 {
         return Err("Failed to receive response".to_owned());
+    }
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpQueryHeaders(
+            h_request: HInternet,
+            dw_info_level: u32,
+            pwsz_name: *const u16,
+            lp_buffer: *mut core::ffi::c_void,
+            lpdw_buffer_length: *mut u32,
+            lpdw_index: *mut u32,
+        ) -> i32;
+    }
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    let mut status_code: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let _ = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            (&mut status_code as *mut u32).cast(),
+            &mut size,
+            ptr::null_mut(),
+        )
+    };
+    if status_code == 404 {
+        return Ok("__NO_RELEASE__".to_owned());
+    }
+    if status_code == 403 {
+        return Err(
+            crate::i18n::t("GitHub API 请求受限，请稍后再试", "GitHub API rate-limited, try later")
+                .to_owned(),
+        );
+    }
+    if status_code != 0 && !(200..300).contains(&status_code) {
+        return Err(format!("HTTP {status_code}"));
     }
 
     let mut body = Vec::new();
@@ -331,6 +372,10 @@ mod tests {
         }
         assert!(matches!(
             parse_release_json(sample, "0.2.0"),
+            UpdateCheckResult::UpToDate
+        ));
+        assert!(matches!(
+            parse_release_json("__NO_RELEASE__", "0.1.0"),
             UpdateCheckResult::UpToDate
         ));
     }

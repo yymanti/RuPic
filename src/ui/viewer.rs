@@ -86,6 +86,8 @@ pub struct CanvasAction {
     pub copy_image: bool,
     pub reveal_in_explorer: bool,
     pub download_cloud: bool,
+    pub ai_vision: Option<usize>,
+    pub show_properties: bool,
     pub delete_to_recycle_bin: bool,
 }
 
@@ -101,6 +103,7 @@ pub fn render_image_canvas(
     show_checkerboard: bool,
     wheel_switch_image: bool,
     disable_pan: bool,
+    ai_providers: &[(usize, String)],
 ) -> CanvasAction {
     let mut action = CanvasAction::default();
     let available = ui.available_rect_before_wrap();
@@ -260,11 +263,11 @@ pub fn render_image_canvas(
 
     // 右下角缩放胶囊
     let mode_text = if state.fit_mode {
-        format!("适应窗口 · {:.0}%", active_zoom * 100.0)
+        format!("{} · {:.0}%", crate::i18n::t("适应窗口", "Fit"), active_zoom * 100.0)
     } else if (active_zoom - 1.0).abs() < 0.01 {
         "1:1 · 100%".to_owned()
     } else {
-        format!("缩放 · {:.0}%", active_zoom * 100.0)
+        format!("{} · {:.0}%", crate::i18n::t("缩放", "Zoom"), active_zoom * 100.0)
     };
 
     let pill_pos = Pos2::new(available.right() - 16.0, available.bottom() - 14.0);
@@ -287,7 +290,7 @@ pub fn render_image_canvas(
             .corner_radius(CornerRadius::same(14));
             if ui
                 .add(btn)
-                .on_hover_tip("点击切换 适应窗口 / 1:1 原始像素")
+                .on_hover_tip(crate::i18n::t("点击切换 适应窗口 / 1:1 原始像素", "Click to toggle Fit / 1:1"))
                 .clicked()
             {
                 if state.fit_mode {
@@ -317,7 +320,7 @@ pub fn render_image_canvas(
                         ui.horizontal(|ui| {
                             ui.add(egui::Spinner::new().size(12.0));
                             ui.label(
-                                egui::RichText::new("载入原图...")
+                                egui::RichText::new(crate::i18n::t("载入原图...", "Loading..."))
                                     .size(11.0)
                                     .color(theme::text_muted()),
                             );
@@ -329,32 +332,58 @@ pub fn render_image_canvas(
     if !disable_pan {
         resp.context_menu(|ui| {
             ui.set_min_width(152.0);
-            if allow_open_new_window && ui.button("在新窗口中打开").clicked() {
+            if allow_open_new_window && ui.button(crate::i18n::tr(crate::i18n::Tr::OpenNewWindow)).clicked() {
                 action.open_new_window = true;
                 ui.close_menu();
             }
-            if ui.button("复制图片").clicked() {
+            if ui.button(crate::i18n::tr(crate::i18n::Tr::CopyImage)).clicked() {
                 action.copy_image = true;
                 ui.close_menu();
             }
-            if ui.button("复制图片路径").clicked() {
+            if ui.button(crate::i18n::tr(crate::i18n::Tr::CopyImagePath)).clicked() {
                 action.copy_path = true;
                 ui.close_menu();
             }
-            if ui.button("在资源管理器中定位").clicked() {
+            if ui.button(crate::i18n::tr(crate::i18n::Tr::RevealInExplorer)).clicked() {
                 action.reveal_in_explorer = true;
                 ui.close_menu();
             }
-            if ui.button("从云端下载此图片").clicked() {
+            if ui.button(crate::i18n::tr(crate::i18n::Tr::DownloadCloud)).clicked() {
                 action.download_cloud = true;
                 ui.close_menu();
             }
-            if ui.button("设为壁纸").clicked() {
+            if ai_providers.len() == 1 {
+                let (idx, ref name) = ai_providers[0];
+                if ui
+                    .button(format!(
+                        "{}: {name}",
+                        crate::i18n::tr(crate::i18n::Tr::CallAiModel)
+                    ))
+                    .clicked()
+                {
+                    action.ai_vision = Some(idx);
+                    ui.close_menu();
+                }
+            } else if ai_providers.len() > 1 {
+                ui.menu_button(crate::i18n::tr(crate::i18n::Tr::CallAiModel), |ui| {
+                    for (idx, name) in ai_providers {
+                        if ui.button(name).clicked() {
+                            action.ai_vision = Some(*idx);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+            if ui.button(crate::i18n::tr(crate::i18n::Tr::Properties)).clicked() {
+                action.show_properties = true;
+                ui.close_menu();
+            }
+            if ui.button(crate::i18n::tr(crate::i18n::Tr::SetWallpaper)).clicked() {
                 action.set_wallpaper = true;
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("删除至回收站").clicked() {
+            if ui.button(crate::i18n::tr(crate::i18n::Tr::DeleteToRecycle)).clicked() {
                 action.delete_to_recycle_bin = true;
                 ui.close_menu();
             }

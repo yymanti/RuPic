@@ -5,6 +5,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Key, Margin, ResizeDirection, Sense, Stroke, Vec2,
 };
 
+use crate::ai_vision::{AiProfileConfig, AiVisionManager};
 use crate::cache::{ImageCache, ImageKey};
 use crate::cli::LaunchMode;
 use crate::config::{AppConfig, GalleryLayout, LastView, SearchScope, SortBy, StartupScreen, ThemeMode};
@@ -12,6 +13,7 @@ use crate::device_scanner::{self, DeviceScanner};
 use crate::fonts;
 use crate::library_db::{LibraryDb, PhotoRecord};
 use crate::scanner;
+use crate::ui::ai_window;
 use crate::ui::browser;
 use crate::ui::editor;
 use crate::ui::filmstrip::{self, DockSide};
@@ -117,6 +119,8 @@ pub struct RuPicApp {
     last_view: LastView,
     hidden_dirs: Vec<PathBuf>,
     custom_accent: Option<(u8, u8, u8)>,
+    custom_palette: Vec<(u8, u8, u8)>,
+    properties_path: Option<PathBuf>,
     selected_timeline_path: Option<PathBuf>,
     selected_paths: HashSet<PathBuf>,
     selection_anchor: Option<PathBuf>,
@@ -128,6 +132,10 @@ pub struct RuPicApp {
     cloud_done_rx: crossbeam_channel::Receiver<CloudEvent>,
     downloading_files: HashMap<PathBuf, f32>,
     downloading_dirs: HashSet<PathBuf>,
+    ai_profile: AiProfileConfig,
+    ai_manager: AiVisionManager,
+    ai_window_open: bool,
+    ai_dock_right: bool,
     show_scan_prompt: bool,
     last_dir: Option<PathBuf>,
     recent_paths: Vec<PathBuf>,
@@ -224,6 +232,8 @@ impl RuPicApp {
             last_view: cfg.last_view,
             hidden_dirs: cfg.hidden_dirs,
             custom_accent: cfg.custom_accent,
+            custom_palette: cfg.custom_palette,
+            properties_path: None,
             selected_timeline_path: None,
             selected_paths: HashSet::new(),
             selection_anchor: None,
@@ -241,6 +251,10 @@ impl RuPicApp {
             },
             downloading_files: HashMap::new(),
             downloading_dirs: HashSet::new(),
+            ai_profile: AiProfileConfig::load(),
+            ai_manager: AiVisionManager::default(),
+            ai_window_open: false,
+            ai_dock_right: true,
             show_scan_prompt: false,
             last_dir: cfg.last_dir,
             recent_paths: cfg.recent_paths,
@@ -264,10 +278,13 @@ impl RuPicApp {
         app.cloud_done_tx = cd_tx;
         app.cloud_done_rx = cd_rx;
         match launch {
-            LaunchMode::Empty | LaunchMode::SpaceDaemon => {
+            LaunchMode::Empty => {
                 app.window_kind = WindowKind::Main;
                 if let Ok(db) = LibraryDb::open() {
                     app.timeline_records = db.query_timeline(1_000_000);
+                }
+                if app.has_scanned_once {
+                    device_scanner::ensure_watchers_started(app.scan_options());
                 }
                 match app.startup_screen {
                     StartupScreen::Home => {
@@ -338,8 +355,13 @@ impl RuPicApp {
             startup_screen: self.startup_screen,
             last_view: self.last_view,
             hidden_dirs: self.hidden_dirs.clone(),
+            ai_endpoint: self.ai_profile.active_provider().endpoint.clone(),
+            ai_model: self.ai_profile.active_provider().model.clone(),
+            ai_api_key: self.ai_profile.active_provider().api_key.clone(),
+            ai_auto_launch: self.ai_profile.active_provider().auto_launch,
             theme_mode: self.theme_mode,
             custom_accent: self.custom_accent,
+            custom_palette: self.custom_palette.clone(),
             last_dir: self.last_dir.clone(),
             recent_paths: self.recent_paths.clone(),
         }
@@ -402,9 +424,7 @@ impl RuPicApp {
         let opts = self.scan_options();
         self.library_tab = LibraryTab::Timeline;
         self.device_scanner.start_full_scan(opts.clone());
-        for drive in crate::win_shell::list_fixed_drives() {
-            device_scanner::start_watcher(drive, opts.clone());
-        }
+        device_scanner::ensure_watchers_started(opts);
     }
 
     fn open_file(&mut self, path: PathBuf) {
@@ -490,7 +510,7 @@ impl RuPicApp {
 
     fn pick_file_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("图片文件", scanner::SUPPORTED_EXTENSIONS)
+            .add_filter(crate::i18n::t("图片文件", "Images"), scanner::SUPPORTED_EXTENSIONS)
             .pick_file()
         {
             self.record_recent(&path);
@@ -723,6 +743,32 @@ impl RuPicApp {
         }
     }
 
+    fn open_ai_vision(&mut self, paths: Vec<PathBuf>, _force: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        self.ai_window_open = true;
+        if paths.len() > 1 {
+            self.ai_manager.pending_paths = paths;
+            self.ai_manager.status = format!(
+                "已选 {} 张图片，点击「开始识别」",
+                self.ai_manager.pending_paths.len()
+            );
+        } else {
+            self.ai_manager.pending_paths.clear();
+            let active_model = self.ai_profile.active_provider().model.clone();
+            let has_cache = self
+                .ai_manager
+                .results_cache
+                .contains_key(&(paths[0].clone(), active_model));
+            self.ai_manager.status = if has_cache {
+                "已加载缓存结果".to_owned()
+            } else {
+                "待机".to_owned()
+            };
+        }
+    }
+
     fn spawn_cloud_download(&mut self, path: &Path) {
         let owned = path.to_path_buf();
         if self.downloading_files.contains_key(&owned) {
@@ -797,6 +843,16 @@ impl RuPicApp {
             }
             if ca.download_cloud {
                 self.spawn_cloud_download(p);
+            }
+            if let Some(prov_idx) = ca.ai_vision {
+                self.ai_profile.active_provider_idx = prov_idx;
+                self.ai_profile.save();
+                self.open_ai_vision(vec![p.clone()], false);
+            }
+            if ca.show_properties {
+                self.properties_path = Some(p.clone());
+                self.show_info = true;
+                self.info_just_opened = true;
             }
             if ca.set_wallpaper {
                 let _ = crate::win_shell::set_as_wallpaper(p);
@@ -1279,7 +1335,7 @@ impl RuPicApp {
                         }
                     } else if self.window_kind == WindowKind::Main && !self.force_home {
                         ui.label(
-                            egui::RichText::new("图库")
+                            egui::RichText::new(crate::i18n::t("图库", "Library"))
                                 .size(15.0)
                                 .strong()
                                 .color(theme::text_primary()),
@@ -1294,7 +1350,7 @@ impl RuPicApp {
                                     .color(theme::text_primary()),
                             );
                             ui.label(
-                                egui::RichText::new("极速原生看图器")
+                                egui::RichText::new(crate::i18n::t("极速原生看图器", "Fast Native Image Viewer"))
                                     .size(11.0)
                                     .color(theme::text_muted()),
                             );
@@ -1355,7 +1411,7 @@ impl RuPicApp {
                             WindowKind::Main => {
                                 // 主界面窗口：三个竖点（菜单：设置 / 扫描）、置顶、打开
                                 let more_resp = icons::more_menu_button(ui, self.show_settings)
-                                    .on_hover_tip("更多");
+                                    .on_hover_tip(crate::i18n::t("更多", "More"));
                                 let more_popup = ui.make_persistent_id("rupic_more_popup");
                                 if more_resp.clicked() {
                                     ui.memory_mut(|m| m.toggle_popup(more_popup));
@@ -1367,14 +1423,14 @@ impl RuPicApp {
                                     egui::PopupCloseBehavior::CloseOnClick,
                                     |ui| {
                                         ui.set_min_width(136.0);
-                                        if ui.button("回到 RuPic 主界面").clicked() {
+                                        if ui.button(crate::i18n::t("回到 RuPic 主界面", "Back to Home")).clicked() {
                                             self.recent_paths = AppConfig::load().recent_paths;
                                             self.force_home = true;
                                             self.embedded_viewer = false;
                                             self.last_view = LastView::Home;
                                             self.save_config();
                                         }
-                                        if ui.button("设置").clicked() {
+                                        if ui.button(crate::i18n::tr(crate::i18n::Tr::Settings)).clicked() {
                                             self.show_settings = true;
                                         }
                                         let scanning = self
@@ -1387,20 +1443,24 @@ impl RuPicApp {
                                                 .is_paused
                                                 .load(std::sync::atomic::Ordering::Relaxed);
                                             let label =
-                                                if paused { "继续扫描" } else { "暂停扫描" };
+                                                if paused {
+                                                crate::i18n::t("继续扫描", "Resume Scan")
+                                            } else {
+                                                crate::i18n::t("暂停扫描", "Pause Scan")
+                                            };
                                             if ui.button(label).clicked() {
                                                 self.device_scanner.toggle_pause();
                                             }
-                                        } else if ui.button("扫描图库").clicked() {
+                                        } else if ui.button(crate::i18n::t("扫描图库", "Scan Library")).clicked() {
                                             self.request_full_scan();
                                         }
                                     },
                                 );
                                 if icons::pin_button(ui, ctx, self.always_on_top)
                                     .on_hover_tip(if self.always_on_top {
-                                        "取消置顶 (P)"
+                                        crate::i18n::t("取消置顶 (P)", "Unpin (P)")
                                     } else {
-                                        "窗口置顶 (P)"
+                                        crate::i18n::t("窗口置顶 (P)", "Pin on Top (P)")
                                     })
                                     .clicked()
                                 {
@@ -1410,7 +1470,7 @@ impl RuPicApp {
                             WindowKind::StandaloneViewer => {
                                 // 独立看图窗口：仅「信息」与「编辑」两个图标
                                 if icons::info_button(ui, self.show_info)
-                                    .on_hover_tip("图片信息 (I)")
+                                    .on_hover_tip(crate::i18n::t("图片信息 (I)", "Image Info (I)"))
                                     .clicked()
                                 {
                                     self.show_info = !self.show_info;
@@ -1419,7 +1479,7 @@ impl RuPicApp {
                                     }
                                 }
                                 if icons::edit_button(ui, self.edit_session.is_some())
-                                    .on_hover_tip("编辑图片")
+                                    .on_hover_tip(crate::i18n::t("编辑图片", "Edit Image"))
                                     .clicked()
                                 {
                                     self.toggle_edit_mode(ctx);
@@ -1484,7 +1544,7 @@ impl RuPicApp {
                             theme::keycap(ui, "↑");
                             theme::keycap(ui, "↓");
                             ui.label(
-                                egui::RichText::new("切换侧栏项")
+                                egui::RichText::new(crate::i18n::t("切换侧栏项", "Sidebar"))
                                     .size(11.0)
                                     .color(theme::text_muted()),
                             );
@@ -1497,16 +1557,16 @@ impl RuPicApp {
                                 theme::border_subtle(),
                             );
                             ui.add_space(4.0);
-                            theme::keycap(ui, "双击");
+                            theme::keycap(ui, crate::i18n::t("双击", "Dbl-Click"));
                             ui.label(
-                                egui::RichText::new("看图")
+                                egui::RichText::new(crate::i18n::t("看图", "View"))
                                     .size(11.0)
                                     .color(theme::text_muted()),
                             );
                             ui.add_space(6.0);
-                            theme::keycap(ui, "Ctrl+滚轮");
+                            theme::keycap(ui, crate::i18n::t("Ctrl+滚轮", "Ctrl+Wheel"));
                             ui.label(
-                                egui::RichText::new("缩放网格")
+                                egui::RichText::new(crate::i18n::t("缩放网格", "Grid Size"))
                                     .size(11.0)
                                     .color(theme::text_muted()),
                             );
@@ -1587,7 +1647,7 @@ impl RuPicApp {
                             },
                         );
                         ui.label(
-                            egui::RichText::new("缩放图片")
+                            egui::RichText::new(crate::i18n::t("缩放图片", "Zoom"))
                                 .size(11.0)
                                 .color(theme::text_muted()),
                         );
@@ -1598,7 +1658,7 @@ impl RuPicApp {
                                 .horizontal(|ui| {
                                     theme::keycap(ui, "B");
                                     ui.label(
-                                        egui::RichText::new("无边框")
+                                        egui::RichText::new(crate::i18n::t("无边框", "Borderless"))
                                             .size(11.0)
                                             .color(if self.borderless {
                                                 theme::accent()
@@ -1619,7 +1679,7 @@ impl RuPicApp {
                             .horizontal(|ui| {
                                 theme::keycap(ui, "T");
                                 ui.label(
-                                    egui::RichText::new("缩略图")
+                                    egui::RichText::new(crate::i18n::t("缩略图", "Filmstrip"))
                                         .size(11.0)
                                         .color(if self.show_filmstrip {
                                             theme::accent()
@@ -1654,10 +1714,10 @@ impl RuPicApp {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
                         theme::keycap(ui, "←");
                         if self.wheel_switch_image {
-                            theme::keycap(ui, "滚轮↑");
+                            theme::keycap(ui, crate::i18n::t("滚轮↑", "Wheel↑"));
                         }
                         ui.label(
-                            egui::RichText::new("上一张")
+                            egui::RichText::new(crate::i18n::t("上一张", "Prev"))
                                 .size(11.0)
                                 .color(theme::text_muted()),
                         );
@@ -1671,10 +1731,10 @@ impl RuPicApp {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
                         theme::keycap(ui, "→");
                         if self.wheel_switch_image {
-                            theme::keycap(ui, "滚轮↓");
+                            theme::keycap(ui, crate::i18n::t("滚轮↓", "Wheel↓"));
                         }
                         ui.label(
-                            egui::RichText::new("下一张")
+                            egui::RichText::new(crate::i18n::t("下一张", "Next"))
                                 .size(11.0)
                                 .color(theme::text_muted()),
                         );
@@ -1689,7 +1749,7 @@ impl RuPicApp {
                     |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
                         if !self.files.is_empty() {
-                            if ui.small_button("›").on_hover_tip("下一张 (→)").clicked() {
+                            if ui.small_button("›").on_hover_tip(crate::i18n::t("下一张 (→)", "Next (→)")).clicked() {
                                 self.step_image(1);
                             }
                             ui.label(
@@ -1701,7 +1761,7 @@ impl RuPicApp {
                                 .size(11.5)
                                 .color(theme::text_muted()),
                             );
-                            if ui.small_button("‹").on_hover_tip("上一张 (←)").clicked() {
+                            if ui.small_button("‹").on_hover_tip(crate::i18n::t("上一张 (←)", "Prev (←)")).clicked() {
                                 self.step_image(-1);
                             }
                         }
@@ -1776,10 +1836,10 @@ impl RuPicApp {
                     .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.small_button("有边框 (B)").clicked() {
+                            if ui.small_button(crate::i18n::t("有边框 (B)", "Bordered (B)")).clicked() {
                                 self.toggle_borderless();
                             }
-                            if ui.small_button("×").on_hover_tip("关闭 (Esc)").clicked() {
+                            if ui.small_button("×").on_hover_tip(crate::i18n::t("关闭 (Esc)", "Close (Esc)")).clicked() {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         });
@@ -1801,8 +1861,38 @@ impl eframe::App for RuPicApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             }
         }
-        if self.cache.poll_ready() || self.dir_tree.poll_ready() {
+        if self.cache.poll_ready() || self.dir_tree.poll_ready() || self.ai_manager.poll_events() {
             ctx.request_repaint();
+        }
+        if self.ai_window_open {
+            let parent_outer = ctx.input(|i| i.viewport().outer_rect);
+            let active_for_ai = if self.library_tab == LibraryTab::Timeline && !self.embedded_viewer {
+                self.selected_timeline_path
+                    .clone()
+                    .or_else(|| self.files.get(self.current_index).cloned())
+            } else {
+                self.files
+                    .get(self.current_index)
+                    .cloned()
+                    .or_else(|| self.selected_timeline_path.clone())
+            };
+            let ai_act = ai_window::show_ai_window(
+                ctx,
+                parent_outer,
+                &mut self.ai_window_open,
+                &mut self.ai_dock_right,
+                active_for_ai.as_ref(),
+                &mut self.ai_manager,
+                &mut self.ai_profile,
+            );
+            if let Some(p) = ai_act.select_path {
+                if let Some(idx) = self.files.iter().position(|x| x == &p) {
+                    self.go_to(idx);
+                }
+            }
+            if self.ai_manager.is_busy() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
         }
         while let Ok(evt) = self.cloud_done_rx.try_recv() {
             match evt {
@@ -1908,7 +1998,7 @@ impl eframe::App for RuPicApp {
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
-                                        egui::RichText::new("极速、低占用的 Rust 原生看图软件")
+                                        egui::RichText::new(crate::i18n::t("极速、低占用的 Rust 原生看图软件", "Fast, lightweight native Rust image viewer"))
                                             .size(13.0)
                                             .color(theme::text_muted()),
                                     );
@@ -1916,7 +2006,7 @@ impl eframe::App for RuPicApp {
                                     ui.horizontal(|ui| {
                                         let btn_w = 232.0_f32;
                                         ui.add_space((ui.available_width() - btn_w).max(0.0) * 0.5);
-                                        if theme::pill_button(ui, "  打开图库  ", true).clicked()
+                                        if theme::pill_button(ui, crate::i18n::t("  打开图库  ", "  Open Library  "), true).clicked()
                                         {
                                             self.force_home = false;
                                             if self.timeline_records.is_empty() && !self.has_scanned_once {
@@ -1930,7 +2020,7 @@ impl eframe::App for RuPicApp {
                                         }
                                         ui.add_space(12.0);
                                         let open_resp =
-                                            theme::pill_button(ui, "  打开文件/文件夹  ", false);
+                                            theme::pill_button(ui, crate::i18n::t("  打开文件/文件夹  ", "  Open File / Folder  "), false);
                                         let open_popup =
                                             ui.make_persistent_id("rupic_home_open_popup");
                                         if open_resp.clicked() {
@@ -1943,10 +2033,10 @@ impl eframe::App for RuPicApp {
                                             egui::PopupCloseBehavior::CloseOnClick,
                                             |ui| {
                                                 ui.set_min_width(148.0);
-                                                if ui.button("打开图片文件...").clicked() {
+                                                if ui.button(crate::i18n::t("打开图片文件...", "Open Image File...")).clicked() {
                                                     self.pick_file_dialog();
                                                 }
-                                                if ui.button("打开文件夹...").clicked() {
+                                                if ui.button(crate::i18n::t("打开文件夹...", "Open Folder...")).clicked() {
                                                     self.force_home = false;
                                                     self.library_tab = LibraryTab::Folders;
                                                     self.pick_folder_dialog();
@@ -1974,7 +2064,7 @@ impl eframe::App for RuPicApp {
                                         ui.allocate_ui(Vec2::new(list_w, 0.0), |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new("最近打开")
+                                                    egui::RichText::new(crate::i18n::t("最近打开", "Recent"))
                                                         .size(11.0)
                                                         .color(theme::text_muted()),
                                                 );
@@ -1984,13 +2074,14 @@ impl eframe::App for RuPicApp {
                                                         let clr = ui
                                                             .add(
                                                                 egui::Label::new(
-                                                                    egui::RichText::new("清除历史")
+                                                                    egui::RichText::new(crate::i18n::t("清除历史", "Clear History"))
                                                                         .size(11.0)
                                                                         .color(theme::text_muted()),
                                                                 )
+                                                                .selectable(false)
                                                                 .sense(Sense::click()),
                                                             )
-                                                            .on_hover_tip("清空打开历史记录");
+                                                            .on_hover_tip(crate::i18n::t("清空打开历史记录", "Clear recent history"));
                                                         if clr.hovered() {
                                                             ctx.set_cursor_icon(
                                                                 CursorIcon::PointingHand,
@@ -2015,6 +2106,7 @@ impl eframe::App for RuPicApp {
                                                                 .color(theme::text_muted()),
                                                         )
                                                         .truncate()
+                                                        .selectable(false)
                                                         .sense(Sense::click()),
                                                     )
                                                     .on_hover_tip(p.display().to_string());
@@ -2102,6 +2194,7 @@ impl eframe::App for RuPicApp {
                             &mut self.search_query,
                             &mut self.search_scope,
                             &mut self.focus_search,
+                            &self.ai_profile.enabled_providers(),
                             &mut self.time_tree,
                             &self.device_scanner,
                             self.has_scanned_once,
@@ -2145,6 +2238,7 @@ impl eframe::App for RuPicApp {
                                                     self.show_checkerboard,
                                                     wheel_switch,
                                                     disable_pan,
+                                                    &self.ai_profile.enabled_providers(),
                                                 );
                                                 let (ea, blocked) = editor::show_edit_floating_bars(
                                                     ctx,
@@ -2178,6 +2272,7 @@ impl eframe::App for RuPicApp {
                                                 self.show_checkerboard,
                                                 wheel_switch,
                                                 false,
+                                                &self.ai_profile.enabled_providers(),
                                             );
                                         } else if active_path_clone.is_some() && files_len > 0 {
                                             ui.centered_and_justified(|ui| {
@@ -2261,6 +2356,22 @@ impl eframe::App for RuPicApp {
                         }
                         if let Some(path) = tl_act.download_cloud {
                             self.spawn_cloud_download(&path);
+                        }
+                        if let Some((path, prov_idx)) = tl_act.ai_vision_single {
+                            self.ai_profile.active_provider_idx = prov_idx;
+                            self.ai_profile.save();
+                            self.selected_timeline_path = Some(path.clone());
+                            self.open_ai_vision(vec![path], false);
+                        }
+                        if let Some((batch, prov_idx)) = tl_act.ai_vision_batch {
+                            self.ai_profile.active_provider_idx = prov_idx;
+                            self.ai_profile.save();
+                            self.open_ai_vision(batch, true);
+                        }
+                        if let Some(path) = tl_act.show_properties {
+                            self.properties_path = Some(path);
+                            self.show_info = true;
+                            self.info_just_opened = true;
                         }
                         if tl_act.delete_selected {
                             self.delete_selected_images();
@@ -2364,6 +2475,7 @@ impl eframe::App for RuPicApp {
                         &mut self.search_query,
                         &mut self.search_scope,
                         &mut self.focus_search,
+                        &self.ai_profile.enabled_providers(),
                         &mut self.gallery_layout,
                         &mut self.sort_by,
                         &mut self.thumb_size,
@@ -2405,6 +2517,7 @@ impl eframe::App for RuPicApp {
                                                 self.show_checkerboard,
                                                 wheel_switch,
                                                 disable_pan,
+                                                &self.ai_profile.enabled_providers(),
                                             );
                                             let (ea, blocked) = editor::show_edit_floating_bars(
                                                 ctx,
@@ -2438,6 +2551,7 @@ impl eframe::App for RuPicApp {
                                             self.show_checkerboard,
                                             wheel_switch,
                                             false,
+                                            &self.ai_profile.enabled_providers(),
                                         );
                                     } else if active_path_clone.is_some() && files_len > 0 {
                                         ui.centered_and_justified(|ui| {
@@ -2497,6 +2611,30 @@ impl eframe::App for RuPicApp {
                     }
                     if let Some(dir) = act.download_cloud_dir {
                         self.spawn_cloud_dir_download(dir);
+                    }
+                    if let Some((path, prov_idx)) = act.ai_vision_single {
+                        self.ai_profile.active_provider_idx = prov_idx;
+                        self.ai_profile.save();
+                        if let Some(orig) = self.files.iter().position(|x| x == &path) {
+                            self.current_index = orig;
+                        }
+                        self.open_ai_vision(vec![path], false);
+                    }
+                    if let Some((batch, prov_idx)) = act.ai_vision_batch {
+                        self.ai_profile.active_provider_idx = prov_idx;
+                        self.ai_profile.save();
+                        self.open_ai_vision(batch, true);
+                    }
+                    if let Some((dir, prov_idx)) = act.ai_vision_dir {
+                        self.ai_profile.active_provider_idx = prov_idx;
+                        self.ai_profile.save();
+                        let dir_files = scanner::scan_directory(&dir, false);
+                        self.open_ai_vision(dir_files, true);
+                    }
+                    if let Some(path) = act.show_properties {
+                        self.properties_path = Some(path);
+                        self.show_info = true;
+                        self.info_just_opened = true;
                     }
                     if act.delete_selected {
                         self.delete_selected_images();
@@ -2613,6 +2751,7 @@ impl eframe::App for RuPicApp {
                                     self.show_checkerboard,
                                     wheel_switch,
                                     disable_pan,
+                                    &self.ai_profile.enabled_providers(),
                                 );
                                 let (ea, blocked) = editor::show_edit_floating_bars(
                                     ctx,
@@ -2647,6 +2786,7 @@ impl eframe::App for RuPicApp {
                                 self.show_checkerboard,
                                 wheel_switch,
                                 false,
+                                &self.ai_profile.enabled_providers(),
                             );
                             self.handle_canvas_action(ctx, ca, active_path.as_ref());
                         } else if let Some(ref path) = active_path {
@@ -2675,6 +2815,7 @@ impl eframe::App for RuPicApp {
                                         self.show_checkerboard,
                                         wheel_switch,
                                         false,
+                                        &self.ai_profile.enabled_providers(),
                                     );
                                     self.handle_canvas_action(ctx, ca, Some(path));
                                 } else {
@@ -2728,6 +2869,20 @@ impl eframe::App for RuPicApp {
                     self.timeline_records = db.query_timeline(1_000_000);
                 }
                 self.last_timeline_refresh = std::time::Instant::now();
+            } else if !scanning
+                && self.last_timeline_refresh.elapsed().as_secs_f32() >= 1.5
+                && device_scanner::take_library_dirty()
+            {
+                if let Ok(db) = LibraryDb::open() {
+                    self.timeline_records = db.query_timeline(1_000_000);
+                }
+                if self.library_tab == LibraryTab::Folders && !self.embedded_viewer {
+                    if let Some(ref dir) = self.current_dir {
+                        self.files = scanner::scan_directory(dir, self.recursive_active);
+                        scanner::sort_files(&mut self.files, self.sort_by);
+                    }
+                }
+                self.last_timeline_refresh = std::time::Instant::now();
             }
             // 扫描完成自动刷新、展开左侧视图信息栏并进入时间线视图
             if self.was_scanning && !scanning {
@@ -2742,8 +2897,9 @@ impl eframe::App for RuPicApp {
             self.was_scanning = scanning;
         }
 
-        if self.is_viewing_image() && self.show_info {
-            if let Some(ref path) = active_path {
+        if self.show_info {
+            let prop_target = self.properties_path.as_ref().or(active_path.as_ref());
+            if let Some(path) = prop_target {
                 let decoded = self
                     .cache
                     .get_full(path, self.current_page)
@@ -2756,6 +2912,9 @@ impl eframe::App for RuPicApp {
                     self.info_just_opened,
                 );
             }
+        }
+        if !self.show_info {
+            self.properties_path = None;
         }
         self.info_just_opened = false;
 
@@ -2773,6 +2932,7 @@ impl eframe::App for RuPicApp {
             &mut self.show_settings,
             &mut self.theme_mode,
             &mut self.custom_accent,
+            &mut self.custom_palette,
             &mut self.startup_screen,
             &mut self.filmstrip_dock,
             &mut self.gallery_layout,
@@ -2791,6 +2951,7 @@ impl eframe::App for RuPicApp {
             &mut self.update_status_msg,
             &mut on_check_update,
             &mut self.hidden_dirs,
+            &mut self.ai_profile,
             &mut self.shell_status_msg,
         ) {
             if self.enable_icc_color_mgmt != prev_icc {
@@ -2924,7 +3085,7 @@ impl eframe::App for RuPicApp {
         if self.show_scan_prompt {
             let mut keep_open = self.show_scan_prompt;
             let mut start_now = false;
-            egui::Window::new("首次扫描选项")
+            egui::Window::new(crate::i18n::t("首次扫描选项", "First Scan Options"))
                 .open(&mut keep_open)
                 .collapsible(false)
                 .resizable(false)
@@ -2952,10 +3113,10 @@ impl eframe::App for RuPicApp {
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if theme::pill_button(ui, "  开始扫描  ", true).clicked() {
+                        if theme::pill_button(ui, crate::i18n::t("  开始扫描  ", "  Start Scan  "), true).clicked() {
                             start_now = true;
                         }
-                        if theme::pill_button(ui, "  取消  ", false).clicked() {
+                        if theme::pill_button(ui, crate::i18n::t("  取消  ", "  Cancel  "), false).clicked() {
                             self.show_scan_prompt = false;
                         }
                     });
@@ -2970,9 +3131,7 @@ impl eframe::App for RuPicApp {
                 let opts = self.scan_options();
                 self.library_tab = LibraryTab::Timeline;
                 self.device_scanner.start_full_scan(opts.clone());
-                for drive in crate::win_shell::list_fixed_drives() {
-                    device_scanner::start_watcher(drive, opts.clone());
-                }
+                device_scanner::ensure_watchers_started(opts);
             }
         }
     }

@@ -61,7 +61,24 @@ impl LibraryDb {
                      height INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE INDEX IF NOT EXISTS idx_photos_taken ON photos(taken_ts DESC);
-                 CREATE INDEX IF NOT EXISTS idx_photos_dir ON photos(dir);",
+                 CREATE INDEX IF NOT EXISTS idx_photos_dir ON photos(dir);
+                 CREATE TABLE IF NOT EXISTS ocr_results (
+                     path TEXT PRIMARY KEY,
+                     model TEXT NOT NULL,
+                     preset TEXT NOT NULL,
+                     content TEXT NOT NULL,
+                     updated_ts INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS ocr_results_v2 (
+                     path TEXT NOT NULL,
+                     model TEXT NOT NULL,
+                     preset TEXT NOT NULL,
+                     content TEXT NOT NULL,
+                     updated_ts INTEGER NOT NULL,
+                     PRIMARY KEY (path, model)
+                 );
+                 INSERT OR IGNORE INTO ocr_results_v2(path, model, preset, content, updated_ts)
+                     SELECT path, model, preset, content, updated_ts FROM ocr_results;",
             )
             .map_err(|e| format!("初始化表结构失败: {e}"))
     }
@@ -164,6 +181,63 @@ impl LibraryDb {
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
     }
+
+    pub fn upsert_ocr(&self, path: &Path, model: &str, preset: &str, content: &str) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let _ = self.conn.execute(
+            "INSERT INTO ocr_results_v2(path, model, preset, content, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path, model) DO UPDATE SET
+                 preset=excluded.preset,
+                 content=excluded.content,
+                 updated_ts=excluded.updated_ts",
+            params![
+                path.to_string_lossy().as_ref(),
+                model,
+                preset,
+                content,
+                ts,
+            ],
+        );
+    }
+
+    #[allow(dead_code)]
+    pub fn get_ocr(&self, path: &Path) -> Option<(String, String, String)> {
+        self.conn
+            .query_row(
+                "SELECT model, preset, content FROM ocr_results WHERE path = ?1",
+                params![path.to_string_lossy().as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()
+    }
+
+    pub fn load_all_ocr_text(&self) -> std::collections::HashMap<(PathBuf, String), String> {
+        let mut map = std::collections::HashMap::new();
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT path, model, content FROM ocr_results_v2")
+        else {
+            return map;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| {
+            let p: String = r.get(0)?;
+            let m: String = r.get(1)?;
+            let c: String = r.get(2)?;
+            Ok(((PathBuf::from(p), m), c))
+        }) {
+            for (k, c) in rows.filter_map(Result::ok) {
+                map.insert(k, c);
+            }
+        }
+        map
+    }
+
+    #[cfg(test)]
+    fn _test_marker(&self) {}
 }
 
 #[cfg(test)]

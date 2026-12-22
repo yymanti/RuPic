@@ -601,9 +601,34 @@ pub fn is_network_path(path: &std::path::Path) -> bool {
     imp::is_network_path(path)
 }
 
+fn cloud_attr_cache() -> &'static std::sync::RwLock<std::collections::HashMap<std::path::PathBuf, bool>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<std::path::PathBuf, bool>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub fn invalidate_cloud_cache(path: &std::path::Path) {
+    if let Ok(mut map) = cloud_attr_cache().write() {
+        map.remove(path);
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn is_cloud_placeholder(path: &std::path::Path) -> bool {
-    imp::is_cloud_placeholder(path)
+    if let Ok(map) = cloud_attr_cache().read() {
+        if let Some(&cached) = map.get(path) {
+            return cached;
+        }
+    }
+    let res = imp::is_cloud_placeholder(path);
+    if let Ok(mut map) = cloud_attr_cache().write() {
+        if map.len() > 50_000 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), res);
+    }
+    res
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -740,6 +765,7 @@ pub fn hydrate_cloud_file_with_progress(
         }
     }
     on_progress(1.0);
+    invalidate_cloud_cache(path);
     Ok(())
 }
 
@@ -1075,3 +1101,44 @@ pub fn get_shell_thumbnail(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     Err("仅支持 Windows 平台".to_owned())
 }
+
+#[cfg(target_os = "windows")]
+pub fn apply_win11_round_by_title(title: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+
+    let wide: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
+        if hwnd != 0 {
+            let pref: u32 = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&pref as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_win11_round_by_title(_title: &str) {}

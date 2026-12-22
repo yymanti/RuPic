@@ -272,6 +272,10 @@ pub struct BrowserAction {
     pub reveal_in_explorer: Option<PathBuf>,
     pub download_cloud: Option<PathBuf>,
     pub download_cloud_dir: Option<PathBuf>,
+    pub ai_vision_single: Option<(PathBuf, usize)>,
+    pub ai_vision_batch: Option<(Vec<PathBuf>, usize)>,
+    pub ai_vision_dir: Option<(PathBuf, usize)>,
+    pub show_properties: Option<PathBuf>,
     pub delete_path: Option<PathBuf>,
     pub delete_selected: bool,
     pub select_dir: Option<PathBuf>,
@@ -317,6 +321,7 @@ pub fn show_browser(
     search_query: &mut String,
     search_scope: &mut SearchScope,
     focus_search: &mut bool,
+    ai_providers: &[(usize, String)],
     layout: &mut GalleryLayout,
     sort_by: &mut SortBy,
     thumb_size: &mut f32,
@@ -342,6 +347,10 @@ pub fn show_browser(
         reveal_in_explorer: None,
         download_cloud: None,
         download_cloud_dir: None,
+        ai_vision_single: None,
+        ai_vision_batch: None,
+        ai_vision_dir: None,
+        show_properties: None,
         delete_path: None,
         delete_selected: false,
         select_dir: None,
@@ -393,7 +402,7 @@ pub fn show_browser(
             }
                 ui.horizontal(|ui| {
                     let view_resp = icons::view_mode_selector_button(ui, false)
-                        .on_hover_tip("切换视图");
+                        .on_hover_tip(crate::i18n::t("切换视图", "Switch View"));
                     let view_popup = ui.make_persistent_id("rupic_br_side_view_popup");
                     if view_resp.clicked() {
                         ui.memory_mut(|m| m.toggle_popup(view_popup));
@@ -405,15 +414,15 @@ pub fn show_browser(
                         egui::PopupCloseBehavior::CloseOnClick,
                         |ui| {
                             ui.set_min_width(110.0);
-                            if ui.selectable_label(false, "时间线").clicked() {
+                            if ui.selectable_label(false, crate::i18n::tr(crate::i18n::Tr::Timeline)).clicked() {
                                 action.switch_to_timeline = true;
                             }
-                            let _ = ui.selectable_label(true, "文件夹");
+                            let _ = ui.selectable_label(true, crate::i18n::tr(crate::i18n::Tr::Folders));
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::sidebar_toggle_button(ui, false)
-                            .on_hover_tip("收起文件夹树")
+                            .on_hover_tip(crate::i18n::t("收起文件夹树", "Collapse Tree"))
                             .clicked()
                         {
                             *show_dir_tree = false;
@@ -583,20 +592,37 @@ pub fn show_browser(
                             }
                             resp.context_menu(|ui| {
                                 ui.set_min_width(152.0);
-                                if ui.button("复制文件夹路径").clicked() {
+                                if ui.button(crate::i18n::t("复制文件夹路径", "Copy Folder Path")).clicked() {
                                     ctx.copy_text(node.path.to_string_lossy().into_owned());
                                     ui.close_menu();
                                 }
-                                if ui.button("在资源管理器中定位").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::RevealInExplorer)).clicked() {
                                     action.reveal_in_explorer = Some(node.path.clone());
                                     ui.close_menu();
                                 }
-                                if node.is_network && ui.button("从云端下载此文件夹").clicked() {
+                                if node.is_network && ui.button(crate::i18n::t("从云端下载此文件夹", "Download Folder")).clicked() {
                                     action.download_cloud_dir = Some(node.path.clone());
                                     ui.close_menu();
                                 }
+                                if ai_providers.len() == 1 {
+                                    let (idx, ref name) = ai_providers[0];
+                                    if ui.button(format!("调用 AI 批量处理：{name}")).clicked() {
+                                        action.ai_vision_dir = Some((node.path.clone(), idx));
+                                        ui.close_menu();
+                                    }
+                                } else if ai_providers.len() > 1 {
+                                    ui.menu_button(crate::i18n::tr(crate::i18n::Tr::CallAiBatch), |ui| {
+                                        for (idx, name) in ai_providers {
+                                            if ui.button(name).clicked() {
+                                                action.ai_vision_dir =
+                                                    Some((node.path.clone(), *idx));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                }
                                 ui.separator();
-                                if ui.button("屏蔽此文件夹").clicked() {
+                                if ui.button(crate::i18n::tr(crate::i18n::Tr::HideFolder)).clicked() {
                                     action.hide_dir = Some(node.path.clone());
                                     ui.close_menu();
                                 }
@@ -617,7 +643,7 @@ pub fn show_browser(
             ui.horizontal(|ui| {
                 if !*show_dir_tree {
                     if icons::sidebar_toggle_button(ui, false)
-                        .on_hover_tip("展开文件夹树")
+                        .on_hover_tip(crate::i18n::t("展开文件夹树", "Expand Tree"))
                         .clicked()
                     {
                         *show_dir_tree = true;
@@ -627,26 +653,69 @@ pub fn show_browser(
                 }
 
                 if embedded_viewer {
-                    if theme::pill_button(ui, "< 返回图库", false)
-                        .on_hover_tip("返回文件夹图库 (Esc / Backspace)")
+                    if theme::pill_button(ui, crate::i18n::tr(crate::i18n::Tr::BackToLibrary), false)
+                        .on_hover_tip(crate::i18n::t("返回文件夹图库 (Esc / Backspace)", "Back to folder (Esc / Backspace)"))
                         .clicked()
                     {
                         action.exit_embedded = true;
                     }
                 } else if let Some(dir) = current_dir {
-                    let max_w = (ui.available_width() - 240.0).max(60.0);
-                    let dir_str = dir.display().to_string();
+                    let max_w = (ui.available_width() - 280.0).max(80.0);
+                    let mut segs: Vec<(String, PathBuf)> = Vec::new();
+                    let mut acc = PathBuf::new();
+                    for comp in dir.components() {
+                        acc.push(comp.as_os_str());
+                        let label = comp
+                            .as_os_str()
+                            .to_string_lossy()
+                            .trim_end_matches(['\\', '/'])
+                            .to_owned();
+                        if !label.is_empty() {
+                            segs.push((label, acc.clone()));
+                        }
+                    }
                     ui.allocate_ui(Vec2::new(max_w, 24.0), |ui| {
                         ui.set_max_width(max_w);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&dir_str)
-                                    .size(12.0)
-                                    .color(theme::text_muted()),
+                        egui::ScrollArea::horizontal()
+                            .id_salt("rupic_dir_breadcrumb_scroll")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                             )
-                            .truncate(),
-                        )
-                        .on_hover_tip(&dir_str);
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for (idx, (label, seg_path)) in segs.iter().enumerate() {
+                                        if idx > 0 {
+                                            ui.label(
+                                                egui::RichText::new("/")
+                                                    .size(12.0)
+                                                    .color(theme::text_muted()),
+                                            );
+                                        }
+                                        let is_last = idx + 1 == segs.len();
+                                        let r = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label)
+                                                    .size(12.0)
+                                                    .color(if is_last {
+                                                        theme::text_primary()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }),
+                                            )
+                                            .selectable(false)
+                                            .sense(Sense::click()),
+                                        );
+                                        if r.hovered() && !is_last {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if r.clicked() && !is_last {
+                                            action.select_dir = Some(seg_path.clone());
+                                        }
+                                    }
+                                });
+                            });
                     });
                 }
 
@@ -654,20 +723,20 @@ pub fn show_browser(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if embedded_viewer {
                         if icons::info_button(ui, show_info)
-                            .on_hover_tip("图片信息 (I)")
+                            .on_hover_tip(crate::i18n::t("图片信息 (I)", "Image Info (I)"))
                             .clicked()
                         {
                             action.toggle_info = true;
                         }
                         if icons::edit_button(ui, edit_active)
-                            .on_hover_tip("编辑图片")
+                            .on_hover_tip(crate::i18n::t("编辑图片", "Edit Image"))
                             .clicked()
                         {
                             action.toggle_edit = true;
                         }
                     } else {
                         let layout_resp = icons::layout_selector_button(ui, *layout)
-                            .on_hover_tip("切换布局");
+                            .on_hover_tip(crate::i18n::t("切换布局", "Switch Layout"));
                         let popup_id = ui.make_persistent_id("rupic_layout_popup");
                         if layout_resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(popup_id));
@@ -680,14 +749,14 @@ pub fn show_browser(
                             |ui| {
                                 ui.set_min_width(110.0);
                                 if ui
-                                    .selectable_label(*layout == GalleryLayout::Grid, "网格")
+                                    .selectable_label(*layout == GalleryLayout::Grid, crate::i18n::tr(crate::i18n::Tr::Grid))
                                     .clicked()
                                 {
                                     *layout = GalleryLayout::Grid;
                                     action.config_changed = true;
                                 }
                                 if ui
-                                    .selectable_label(*layout == GalleryLayout::Masonry, "瀑布流")
+                                    .selectable_label(*layout == GalleryLayout::Masonry, crate::i18n::tr(crate::i18n::Tr::Masonry))
                                     .clicked()
                                 {
                                     *layout = GalleryLayout::Masonry;
@@ -698,7 +767,7 @@ pub fn show_browser(
 
                         ui.add_space(4.0);
                         let sort_resp =
-                            icons::sort_selector_button(ui).on_hover_tip("排序方式");
+                            icons::sort_selector_button(ui).on_hover_tip(crate::i18n::t("排序方式", "Sort by"));
                         let sort_popup = ui.make_persistent_id("rupic_sort_popup");
                         if sort_resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(sort_popup));
@@ -711,12 +780,12 @@ pub fn show_browser(
                             |ui| {
                                 ui.set_min_width(136.0);
                                 let opts = [
-                                    (SortBy::NameAsc, "名称 (A → Z)"),
-                                    (SortBy::NameDesc, "名称 (Z → A)"),
-                                    (SortBy::DateDesc, "修改时间 (新 → 旧)"),
-                                    (SortBy::DateAsc, "修改时间 (旧 → 新)"),
-                                    (SortBy::SizeDesc, "文件大小 (大 → 小)"),
-                                    (SortBy::SizeAsc, "文件大小 (小 → 大)"),
+                                    (SortBy::NameAsc, crate::i18n::t("名称 (A → Z)", "Name (A → Z)")),
+                                    (SortBy::NameDesc, crate::i18n::t("名称 (Z → A)", "Name (Z → A)")),
+                                    (SortBy::DateDesc, crate::i18n::t("修改时间 (新 → 旧)", "Modified (Newest)")),
+                                    (SortBy::DateAsc, crate::i18n::t("修改时间 (旧 → 新)", "Modified (Oldest)")),
+                                    (SortBy::SizeDesc, crate::i18n::t("文件大小 (大 → 小)", "Size (Largest)")),
+                                    (SortBy::SizeAsc, crate::i18n::t("文件大小 (小 → 大)", "Size (Smallest)")),
                                 ];
                                 for (val, label) in opts {
                                     if ui.selectable_label(*sort_by == val, label).clicked()
@@ -733,9 +802,9 @@ pub fn show_browser(
                         ui.add_space(4.0);
                         let scope_resp = icons::search_scope_button(ui).on_hover_tip(
                             if *search_scope == SearchScope::CurrentFolder {
-                                "搜索范围：当前文件夹"
+                                crate::i18n::t("搜索范围：当前文件夹", "Scope: Current folder")
                             } else {
-                                "搜索范围：整个图库"
+                                crate::i18n::t("搜索范围：整个图库", "Scope: Whole library")
                             },
                         );
                         let scope_popup = ui.make_persistent_id("rupic_br_search_scope_popup");
@@ -752,7 +821,7 @@ pub fn show_browser(
                                 if ui
                                     .selectable_label(
                                         *search_scope == SearchScope::CurrentFolder,
-                                        "当前文件夹",
+                                        crate::i18n::t("当前文件夹", "Current Folder"),
                                     )
                                     .clicked()
                                 {
@@ -761,7 +830,7 @@ pub fn show_browser(
                                 if ui
                                     .selectable_label(
                                         *search_scope == SearchScope::WholeLibrary,
-                                        "整个图库",
+                                        crate::i18n::t("整个图库", "Whole Library"),
                                     )
                                     .clicked()
                                 {
@@ -773,9 +842,9 @@ pub fn show_browser(
                             search_query.clear();
                         }
                         let hint = if *search_scope == SearchScope::CurrentFolder {
-                            "搜当前文件夹"
+                            crate::i18n::t("搜当前文件夹", "Search folder")
                         } else {
-                            "搜整个图库"
+                            crate::i18n::t("搜整个图库", "Search library")
                         };
                         let search_resp = ui.add(
                             egui::TextEdit::singleline(search_query)
@@ -835,13 +904,27 @@ pub fn show_browser(
                     ui.add_space(ui.available_height() * 0.36);
                     ui.label(
                         egui::RichText::new(if current_dir.is_none() {
-                            "尚未打开文件夹"
+                            crate::i18n::t("尚未打开文件夹", "No folder opened")
                         } else {
-                            "当前文件夹没有支持的图片"
+                            crate::i18n::t(
+                                "当前文件夹没有直接包含支持的图片",
+                                "No supported images directly in this folder",
+                            )
                         })
                         .size(14.0)
                         .color(theme::text_muted()),
                     );
+                    if current_dir.is_some() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(crate::i18n::t(
+                                "若图片位于子文件夹内，可在「设置 → 常规 → 文件夹与侧栏」中开启「包含子文件夹」",
+                                "If images are in subfolders, enable 'Include subfolders' in Settings → General → Folders & Sidebar",
+                            ))
+                            .size(11.5)
+                            .color(theme::text_muted()),
+                        );
+                    }
                     if current_dir.is_none() {
                         ui.add_space(12.0);
                         if theme::pill_button(ui, "  打开文件夹  ", true).clicked() {
@@ -1110,6 +1193,41 @@ pub fn show_browser(
                                     action.delete_selected = true;
                                     ui.close_menu();
                                 }
+                                if ai_providers.len() == 1 {
+                                    let (idx, ref name) = ai_providers[0];
+                                    if ui
+                                        .button(format!(
+                                            "调用 AI 批量处理：{name} ({})",
+                                            selected_paths.len()
+                                        ))
+                                        .clicked()
+                                    {
+                                        let batch: Vec<PathBuf> = files
+                                            .iter()
+                                            .filter(|p| selected_paths.contains(*p))
+                                            .cloned()
+                                            .collect();
+                                        action.ai_vision_batch = Some((batch, idx));
+                                        ui.close_menu();
+                                    }
+                                } else if ai_providers.len() > 1 {
+                                    ui.menu_button(
+                                        format!("调用 AI 批量处理 ({})", selected_paths.len()),
+                                        |ui| {
+                                            for (idx, name) in ai_providers {
+                                                if ui.button(name).clicked() {
+                                                    let batch: Vec<PathBuf> = files
+                                                        .iter()
+                                                        .filter(|p| selected_paths.contains(*p))
+                                                        .cloned()
+                                                        .collect();
+                                                    action.ai_vision_batch = Some((batch, *idx));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
                                 ui.separator();
                             }
                             if ui.button("在新窗口中打开").clicked() {
@@ -1124,7 +1242,7 @@ pub fn show_browser(
                                 ctx.copy_text(path.to_string_lossy().into_owned());
                                 ui.close_menu();
                             }
-                            if ui.button("在资源管理器中定位").clicked() {
+                            if ui.button(crate::i18n::tr(crate::i18n::Tr::RevealInExplorer)).clicked() {
                                 action.reveal_in_explorer = Some(path.clone());
                                 ui.close_menu();
                             }
@@ -1134,6 +1252,26 @@ pub fn show_browser(
                             }
                             if ui.button("设为壁纸").clicked() {
                                 action.set_wallpaper = Some(path.clone());
+                                ui.close_menu();
+                            }
+                            if ai_providers.len() == 1 {
+                                let (idx, ref name) = ai_providers[0];
+                                if ui.button(format!("调用 AI 模型：{name}")).clicked() {
+                                    action.ai_vision_single = Some((path.clone(), idx));
+                                    ui.close_menu();
+                                }
+                            } else if ai_providers.len() > 1 {
+                                ui.menu_button("调用 AI 模型", |ui| {
+                                    for (idx, name) in ai_providers {
+                                        if ui.button(name).clicked() {
+                                            action.ai_vision_single = Some((path.clone(), *idx));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
+                            if ui.button("属性").clicked() {
+                                action.show_properties = Some(path.clone());
                                 ui.close_menu();
                             }
                             ui.separator();

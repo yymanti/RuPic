@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 
+use crate::ai_vision::{AiProfileConfig, OcrPresetConfig};
 use crate::config::{GalleryLayout, StartupScreen, ThemeMode};
 use crate::i18n::{self, Language};
 use crate::ui::filmstrip::DockSide;
@@ -15,6 +16,7 @@ pub fn show_settings_panel(
     open: &mut bool,
     theme_mode: &mut ThemeMode,
     custom_accent: &mut Option<(u8, u8, u8)>,
+    custom_palette: &mut Vec<(u8, u8, u8)>,
     startup_screen: &mut StartupScreen,
     filmstrip_dock: &mut DockSide,
     gallery_layout: &mut GalleryLayout,
@@ -33,6 +35,7 @@ pub fn show_settings_panel(
     update_status_msg: &mut Option<String>,
     on_check_update: &mut bool,
     hidden_dirs: &mut Vec<PathBuf>,
+    ai_profile: &mut AiProfileConfig,
     status_msg: &mut Option<String>,
 ) -> bool {
     if !*open {
@@ -46,7 +49,7 @@ pub fn show_settings_panel(
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .default_width(340.0)
+        .auto_sized()
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .frame(
             egui::Frame::new()
@@ -56,6 +59,8 @@ pub fn show_settings_panel(
                 .stroke(Stroke::new(1.0_f32, theme::border_subtle())),
         )
         .show(ctx, |ui| {
+            ui.set_width(380.0);
+            let scroll_max_h = (ctx.screen_rect().height() - 160.0).clamp(320.0, 520.0);
             // 自定义标题栏：无快捷键文字，右侧使用统一圆角矩形关闭图标
             ui.horizontal(|ui| {
                 ui.label(
@@ -71,12 +76,409 @@ pub fn show_settings_panel(
                 });
             });
 
+            ui.add_space(6.0);
+            // 顶部横向大号粗体无衬底 Tab：常规 | AI 模型接入
+            let tab_id = egui::Id::new("rupic_settings_active_tab");
+            let mut active_tab: usize = ctx.data(|d| d.get_temp(tab_id).unwrap_or(0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(20.0, 0.0);
+                for (idx, title) in [
+                    (0usize, i18n::t("常规", "General")),
+                    (1usize, i18n::t("AI 模型接入", "AI Models")),
+                ] {
+                    let is_act = active_tab == idx;
+                    let resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .size(15.5)
+                                .strong()
+                                .color(if is_act {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_muted()
+                                }),
+                        )
+                        .selectable(false)
+                        .sense(egui::Sense::click()),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if is_act {
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(resp.rect.left(), resp.rect.bottom() + 4.0),
+                                egui::pos2(resp.rect.right(), resp.rect.bottom() + 4.0),
+                            ],
+                            Stroke::new(2.0_f32, theme::accent()),
+                        );
+                    }
+                    if resp.clicked() {
+                        active_tab = idx;
+                    }
+                }
+            });
+            ctx.data_mut(|d| d.insert_temp(tab_id, active_tab));
+
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(10.0);
 
+            if active_tab == 1 {
+                let mut ai_changed = false;
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let en_label = if ai_profile.enabled {
+                                i18n::t("已启用", "Enabled")
+                            } else {
+                                i18n::t("已禁用", "Disabled")
+                            };
+                            if theme::pill_button(ui, en_label, ai_profile.enabled).clicked() {
+                                ai_profile.enabled = !ai_profile.enabled;
+                                ai_changed = true;
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .checkbox(
+                                    &mut ai_profile.auto_unload_on_switch,
+                                    i18n::t(
+                                        "切换模型发送时自动卸载旧本地模型",
+                                        "Auto-unload old local model",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                ai_changed = true;
+                            }
+                            /*
+                            // 已内置主流 AI 预设模板，暂时隐藏导入/导出/恢复默认按钮（保留代码）
+                            ui.separator();
+                            if theme::pill_button(ui, "导入配置文件", false).clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("INI 配置", &["ini", "cfg", "txt"])
+                                    .pick_file()
+                                {
+                                    match std::fs::read_to_string(&path) {
+                                        Ok(text) => {
+                                            let parsed = AiProfileConfig::parse(&text);
+                                            for p in parsed.providers {
+                                                if let Some(existing) = ai_profile
+                                                    .providers
+                                                    .iter_mut()
+                                                    .find(|x| x.name == p.name && !p.name.is_empty())
+                                                {
+                                                    *existing = p;
+                                                } else {
+                                                    ai_profile.providers.push(p);
+                                                }
+                                            }
+                                            if !parsed.ocr_presets.is_empty() {
+                                                ai_profile.ocr_presets = parsed.ocr_presets;
+                                            }
+                                            ai_profile.save();
+                                            *status_msg = Some("已导入 AI 配置文件".to_owned());
+                                        }
+                                        Err(e) => {
+                                            *status_msg = Some(format!("读取失败：{e}"));
+                                        }
+                                    }
+                                }
+                            }
+                            if theme::pill_button(ui, "导出空白模板", false).clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("ai_profile_template.ini")
+                                    .add_filter("INI 配置", &["ini"])
+                                    .save_file()
+                                {
+                                    match std::fs::write(&path, AiProfileConfig::blank_template()) {
+                                        Ok(()) => *status_msg = Some("已导出空白模板".to_owned()),
+                                        Err(e) => *status_msg = Some(format!("导出失败：{e}")),
+                                    }
+                                }
+                            }
+                            if theme::pill_button(ui, "恢复默认", false).clicked() {
+                                *ai_profile = AiProfileConfig::default();
+                                ai_changed = true;
+                            }
+                            */
+                        });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(i18n::t("已配置 AI 模型", "Configured AI Models"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            );
+                            let add_btn = theme::pill_button(
+                                ui,
+                                i18n::t("+ 添加预设", "+ Add Preset"),
+                                false,
+                            );
+                            let preset_popup = ui.make_persistent_id("ai_add_preset_popup");
+                            if add_btn.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(preset_popup));
+                            }
+                            egui::popup_below_widget(
+                                ui,
+                                preset_popup,
+                                &add_btn,
+                                egui::PopupCloseBehavior::CloseOnClick,
+                                |ui| {
+                                    ui.set_min_width(190.0);
+                                    ui.label(
+                                        egui::RichText::new(i18n::t("本地模型", "Local Models"))
+                                            .size(10.5)
+                                            .color(theme::text_muted()),
+                                    );
+                                    for preset in
+                                        crate::ai_vision::AiProviderConfig::builtin_local_presets()
+                                    {
+                                        if ui.selectable_label(false, &preset.name).clicked() {
+                                            ai_profile.providers.push(preset);
+                                            ai_profile.active_provider_idx =
+                                                ai_profile.providers.len() - 1;
+                                            ai_changed = true;
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(i18n::t("云端模型", "Cloud Models"))
+                                            .size(10.5)
+                                            .color(theme::text_muted()),
+                                    );
+                                    for preset in
+                                        crate::ai_vision::AiProviderConfig::builtin_cloud_presets()
+                                    {
+                                        if ui.selectable_label(false, &preset.name).clicked() {
+                                            ai_profile.providers.push(preset);
+                                            ai_profile.active_provider_idx =
+                                                ai_profile.providers.len() - 1;
+                                            ai_changed = true;
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.selectable_label(false, i18n::t("自定义空白模型", "Custom Blank Model")).clicked() {
+                                        ai_profile.providers.push(
+                                            crate::ai_vision::AiProviderConfig {
+                                                enabled: true,
+                                                name: i18n::t("自定义模型", "Custom Model").to_owned(),
+                                                endpoint: "https://".to_owned(),
+                                                model: String::new(),
+                                                api_key: String::new(),
+                                                auto_launch: false,
+                                            },
+                                        );
+                                        ai_profile.active_provider_idx =
+                                            ai_profile.providers.len() - 1;
+                                        ai_changed = true;
+                                    }
+                                },
+                            );
+                            if ai_profile.providers.len() > 1
+                                && theme::pill_button(
+                                    ui,
+                                    i18n::t("删除当前", "Remove"),
+                                    false,
+                                )
+                                .clicked()
+                            {
+                                let idx = ai_profile
+                                    .active_provider_idx
+                                    .min(ai_profile.providers.len() - 1);
+                                ai_profile.providers.remove(idx);
+                                if ai_profile.active_provider_idx >= ai_profile.providers.len() {
+                                    ai_profile.active_provider_idx =
+                                        ai_profile.providers.len().saturating_sub(1);
+                                }
+                                ai_changed = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            for (i, p) in ai_profile.providers.iter().enumerate() {
+                                let base = if p.name.trim().is_empty() {
+                                    i18n::t("未命名", "Untitled")
+                                } else {
+                                    crate::ai_vision::display_provider_name(p.name.as_str())
+                                };
+                                let label = if p.enabled {
+                                    base.to_owned()
+                                } else {
+                                    format!("{base} ({})", i18n::t("停用", "Off"))
+                                };
+                                if theme::pill_button(
+                                    ui,
+                                    &label,
+                                    i == ai_profile.active_provider_idx,
+                                )
+                                .clicked()
+                                {
+                                    ai_profile.active_provider_idx = i;
+                                    ai_changed = true;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        let prov = ai_profile.active_provider_mut();
+                        if ui
+                            .checkbox(
+                                &mut prov.enabled,
+                                i18n::t(
+                                    "启用此模型（出现在右键二级选单中）",
+                                    "Enable in context menu",
+                                ),
+                            )
+                            .changed()
+                        {
+                            ai_changed = true;
+                        }
+                        ui.add_space(4.0);
+                        egui::Grid::new("ai_model_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(i18n::t("方案名称", "Name")).size(11.5).color(theme::text_muted()));
+                                if ui.add(egui::TextEdit::singleline(&mut prov.name).desired_width(210.0)).changed() {
+                                    ai_changed = true;
+                                }
+                                ui.end_row();
+                                ui.label(egui::RichText::new(i18n::t("API 地址", "Endpoint")).size(11.5).color(theme::text_muted()));
+                                if ui.add(egui::TextEdit::singleline(&mut prov.endpoint).desired_width(210.0)).changed() {
+                                    ai_changed = true;
+                                }
+                                ui.end_row();
+                                ui.label(egui::RichText::new("Model ID").size(11.5).color(theme::text_muted()));
+                                if ui.add(egui::TextEdit::singleline(&mut prov.model).desired_width(210.0)).changed() {
+                                    ai_changed = true;
+                                }
+                                ui.end_row();
+                                ui.label(egui::RichText::new("API Key").size(11.5).color(theme::text_muted()));
+                                if ui.add(egui::TextEdit::singleline(&mut prov.api_key).desired_width(210.0)).changed() {
+                                    ai_changed = true;
+                                }
+                                ui.end_row();
+                            });
+                        if prov.is_local() {
+                            if ui
+                                .checkbox(
+                                    &mut prov.auto_launch,
+                                    i18n::t("离线时自动拉起本地 llama-server", "Auto-launch local llama-server if offline"),
+                                )
+                                .changed()
+                            {
+                                ai_changed = true;
+                            }
+                        } else {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(i18n::t("云端 HTTPS 接口将自动走系统代理并需要填写 API Key", "Cloud HTTPS endpoints use system proxy and require an API Key"))
+                                    .size(11.0)
+                                    .color(theme::text_muted()),
+                            );
+                        }
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(i18n::t("OCR 模式方案", "OCR Presets"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            );
+                            if theme::pill_button(ui, i18n::t("+ 添加方案", "+ Add Preset"), false).clicked() {
+                                ai_profile.ocr_presets.push(OcrPresetConfig {
+                                    name: i18n::t("新方案", "New Preset").to_owned(),
+                                    max_edge: 1600,
+                                    jpeg_quality: 90,
+                                    prompt: String::new(),
+                                });
+                                ai_changed = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let mut del_idx: Option<usize> = None;
+                        for (i, preset) in ai_profile.ocr_presets.iter_mut().enumerate() {
+                            egui::Frame::new()
+                                .fill(theme::bg_canvas())
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(8))
+                                .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut preset.name)
+                                                    .desired_width(110.0)
+                                                    .hint_text(i18n::t("方案名", "Preset Name")),
+                                            )
+                                            .changed()
+                                        {
+                                            ai_changed = true;
+                                        }
+                                        ui.label(egui::RichText::new(i18n::t("长边", "Max Edge")).size(11.0).color(theme::text_muted()));
+                                        if ui
+                                            .add(egui::DragValue::new(&mut preset.max_edge).range(512..=4096).speed(64))
+                                            .changed()
+                                        {
+                                            ai_changed = true;
+                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button(i18n::tr(i18n::Tr::Delete)).clicked() {
+                                                del_idx = Some(i);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::multiline(&mut preset.prompt)
+                                                .desired_rows(2)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(i18n::t("输入该 OCR 方案的提示词 Prompt...", "Enter prompt for this OCR preset...")),
+                                        )
+                                        .changed()
+                                    {
+                                        ai_changed = true;
+                                    }
+                                });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(i) = del_idx {
+                            ai_profile.ocr_presets.remove(i);
+                            ai_changed = true;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(i18n::t(
+                                "对话模式：在 AI 窗口顶部的模式下拉中切换即可多轮提问。",
+                                "Chat Mode: Switch mode in the AI window header for multi-turn Q&A.",
+                            ))
+                                .size(11.0)
+                                .color(theme::text_muted()),
+                        );
+                        if let Some(ref msg) = status_msg {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(msg).size(11.0).color(theme::accent()));
+                        }
+                    });
+                if ai_changed {
+                    ai_profile.save();
+                }
+                return;
+            }
+
             egui::ScrollArea::vertical()
-                .max_height(520.0)
+                .max_height(scroll_max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
 
@@ -132,7 +534,7 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("外观主题")
+                egui::RichText::new(i18n::tr(i18n::Tr::Appearance))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
@@ -140,9 +542,9 @@ pub fn show_settings_panel(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for (mode, label) in [
-                    (ThemeMode::System, "跟随系统"),
-                    (ThemeMode::Light, "浅色"),
-                    (ThemeMode::Dark, "深色"),
+                    (ThemeMode::System, i18n::tr(i18n::Tr::FollowSystem)),
+                    (ThemeMode::Light, i18n::tr(i18n::Tr::ThemeLight)),
+                    (ThemeMode::Dark, i18n::tr(i18n::Tr::ThemeDark)),
                 ] {
                     let selected = *theme_mode == mode;
                     if theme::pill_button(ui, label, selected).clicked() && !selected {
@@ -155,12 +557,12 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("主题色")
+                    egui::RichText::new(i18n::tr(i18n::Tr::AccentColor))
                         .size(11.5)
                         .color(theme::text_muted()),
                 );
                 let sys_sel = custom_accent.is_none();
-                if theme::pill_button(ui, "系统", sys_sel).clicked() && !sys_sel {
+                if theme::pill_button(ui, i18n::tr(i18n::Tr::SystemAccent), sys_sel).clicked() && !sys_sel {
                     *custom_accent = None;
                     theme::set_custom_accent(ctx, None);
                     changed = true;
@@ -194,14 +596,99 @@ pub fn show_settings_panel(
                         changed = true;
                     }
                 }
+                for &(r, g, b) in custom_palette.iter() {
+                    let is_sel = *custom_accent == Some((r, g, b));
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                    ui.painter().circle_filled(
+                        rect.center(),
+                        if is_sel { 8.5 } else { 7.5 },
+                        Color32::from_rgb(r, g, b),
+                    );
+                    if is_sel {
+                        ui.painter().circle_stroke(
+                            rect.center(),
+                            9.5,
+                            Stroke::new(1.5_f32, theme::text_primary()),
+                        );
+                    }
+                    if resp.clicked() && !is_sel {
+                        *custom_accent = Some((r, g, b));
+                        theme::set_custom_accent(ctx, Some((r, g, b)));
+                        changed = true;
+                    }
+                }
+                let picker_id = egui::Id::new("rupic_color_picker_open");
+                let mut picker_open: bool = ctx.data(|d| d.get_temp(picker_id).unwrap_or(false));
+                let (pr, presp) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                ui.painter().circle_stroke(
+                    pr.center(),
+                    8.0,
+                    Stroke::new(1.2_f32, theme::text_muted()),
+                );
+                ui.painter().line_segment(
+                    [pr.center() - egui::vec2(3.5, 0.0), pr.center() + egui::vec2(3.5, 0.0)],
+                    Stroke::new(1.3_f32, theme::text_primary()),
+                );
+                ui.painter().line_segment(
+                    [pr.center() - egui::vec2(0.0, 3.5), pr.center() + egui::vec2(0.0, 3.5)],
+                    Stroke::new(1.3_f32, theme::text_primary()),
+                );
+                if presp.on_hover_tip(i18n::t("自定义配色", "Custom Color")).clicked() {
+                    picker_open = !picker_open;
+                    ctx.data_mut(|d| d.insert_temp(picker_id, picker_open));
+                }
             });
+            let picker_id = egui::Id::new("rupic_color_picker_open");
+            if ctx.data(|d| d.get_temp(picker_id).unwrap_or(false)) {
+                let rgb_id = egui::Id::new("rupic_color_picker_rgb");
+                let mut rgb: [u8; 3] = ctx.data(|d| d.get_temp(rgb_id).unwrap_or([96, 165, 250]));
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(theme::bg_canvas())
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+                    .show(ui, |ui| {
+                        let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        if egui::color_picker::color_picker_color32(
+                            ui,
+                            &mut c,
+                            egui::color_picker::Alpha::Opaque,
+                        ) {
+                            rgb = [c.r(), c.g(), c.b()];
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("R");
+                            ui.add(egui::DragValue::new(&mut rgb[0]).range(0..=255));
+                            ui.label("G");
+                            ui.add(egui::DragValue::new(&mut rgb[1]).range(0..=255));
+                            ui.label("B");
+                            ui.add(egui::DragValue::new(&mut rgb[2]).range(0..=255));
+                        });
+                        ui.add_space(6.0);
+                        if theme::pill_button(ui, i18n::t("加入配色方案", "Add to Palette"), true).clicked() {
+                            let tup = (rgb[0], rgb[1], rgb[2]);
+                            if !custom_palette.contains(&tup) {
+                                custom_palette.push(tup);
+                            }
+                            *custom_accent = Some(tup);
+                            theme::set_custom_accent(ctx, Some(tup));
+                            changed = true;
+                            ctx.data_mut(|d| d.insert_temp(picker_id, false));
+                        }
+                    });
+                ctx.data_mut(|d| d.insert_temp(rgb_id, rgb));
+            }
 
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("缩略图通览栏停靠位置")
+                egui::RichText::new(i18n::tr(i18n::Tr::FilmstripDockPos))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
@@ -222,21 +709,30 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("默认图库布局")
+                egui::RichText::new(i18n::t("默认图库布局", "Default Layout"))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if theme::pill_button(ui, "网格", *gallery_layout == GalleryLayout::Grid).clicked()
+                if theme::pill_button(
+                    ui,
+                    i18n::t("网格", "Grid"),
+                    *gallery_layout == GalleryLayout::Grid,
+                )
+                .clicked()
                     && *gallery_layout != GalleryLayout::Grid
                 {
                     *gallery_layout = GalleryLayout::Grid;
                     changed = true;
                 }
-                if theme::pill_button(ui, "瀑布流", *gallery_layout == GalleryLayout::Masonry)
-                    .clicked()
+                if theme::pill_button(
+                    ui,
+                    i18n::t("瀑布流", "Masonry"),
+                    *gallery_layout == GalleryLayout::Masonry,
+                )
+                .clicked()
                     && *gallery_layout != GalleryLayout::Masonry
                 {
                     *gallery_layout = GalleryLayout::Masonry;
@@ -249,16 +745,28 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("文件夹与侧栏")
+                egui::RichText::new(i18n::t("文件夹与侧栏", "Folders & Sidebar"))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
             );
             ui.add_space(4.0);
-            if ui.checkbox(recursive_default, "包含子文件夹").changed() {
+            if ui
+                .checkbox(
+                    recursive_default,
+                    i18n::t("包含子文件夹", "Include subfolders"),
+                )
+                .changed()
+            {
                 changed = true;
             }
-            if ui.checkbox(show_dir_tree, "默认展开左侧层级树").changed() {
+            if ui
+                .checkbox(
+                    show_dir_tree,
+                    i18n::t("默认展开左侧层级树", "Expand sidebar tree by default"),
+                )
+                .changed()
+            {
                 changed = true;
             }
 
@@ -267,14 +775,17 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("图库扫描过滤")
+                egui::RichText::new(i18n::t("图库扫描过滤", "Library Scan Filters"))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
             );
             ui.add_space(4.0);
             if ui
-                .checkbox(filter_small_images, "过滤小图片")
+                .checkbox(
+                    filter_small_images,
+                    i18n::t("过滤小图片", "Filter small images"),
+                )
                 .changed()
             {
                 changed = true;
@@ -283,7 +794,7 @@ pub fn show_settings_panel(
                 ui.indent("small_filter_thresholds", |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("最小体积")
+                            egui::RichText::new(i18n::t("最小体积", "Min size"))
                                 .size(11.5)
                                 .color(theme::text_muted()),
                         );
@@ -299,7 +810,7 @@ pub fn show_settings_panel(
                         }
                         ui.add_space(10.0);
                         ui.label(
-                            egui::RichText::new("最小边长")
+                            egui::RichText::new(i18n::t("最小边长", "Min edge"))
                                 .size(11.5)
                                 .color(theme::text_muted()),
                         );
@@ -317,7 +828,10 @@ pub fn show_settings_panel(
                 });
             }
             if ui
-                .checkbox(filter_corrupt_images, "过滤已损坏的图片")
+                .checkbox(
+                    filter_corrupt_images,
+                    i18n::t("过滤已损坏的图片", "Filter corrupted images"),
+                )
                 .changed()
             {
                 changed = true;
@@ -325,7 +839,10 @@ pub fn show_settings_panel(
             if ui
                 .checkbox(
                     avoid_network_and_cloud,
-                    "避开网络位置与云端占位文件（OneDrive 等）",
+                    i18n::t(
+                        "避开网络位置与云端占位文件（OneDrive 等）",
+                        "Skip network & cloud placeholders (OneDrive, etc.)",
+                    ),
                 )
                 .changed()
             {
@@ -334,11 +851,11 @@ pub fn show_settings_panel(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("自定义排除目录")
+                    egui::RichText::new(i18n::t("自定义排除目录", "Excluded folders"))
                         .size(11.5)
                         .color(theme::text_muted()),
                 );
-                if theme::pill_button(ui, "添加目录", false).clicked() {
+                if theme::pill_button(ui, i18n::t("添加目录", "Add Folder"), false).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         if !custom_excluded_dirs.contains(&dir) {
                             custom_excluded_dirs.push(dir);
@@ -362,7 +879,7 @@ pub fn show_settings_panel(
                             .truncate(),
                         )
                         .on_hover_tip(&disp);
-                        if theme::pill_button(ui, "移除", false).clicked() {
+                        if theme::pill_button(ui, i18n::tr(i18n::Tr::Remove), false).clicked() {
                             remove_idx = Some(i);
                         }
                     });
@@ -378,106 +895,24 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("看图交互")
+                egui::RichText::new(i18n::tr(i18n::Tr::ViewerInteraction))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
             );
             ui.add_space(4.0);
             if ui
-                .checkbox(
-                    wheel_switch_image,
-                    "鼠标滚轮切换上一张 / 下一张（按住 Ctrl + 滚轮缩放）",
-                )
+                .checkbox(wheel_switch_image, i18n::tr(i18n::Tr::WheelSwitchImg))
                 .changed()
             {
                 changed = true;
             }
             if ui
-                .checkbox(
-                    enable_icc_color_mgmt,
-                    "启用 ICC 色彩管理（自动转换至 sRGB）",
-                )
+                .checkbox(enable_icc_color_mgmt, i18n::tr(i18n::Tr::EnableIcc))
                 .changed()
             {
                 changed = true;
             }
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            ui.label(
-                egui::RichText::new("RuPic Space")
-                    .size(12.5)
-                    .strong()
-                    .color(theme::text_primary()),
-            );
-            ui.add_space(4.0);
-            let space_running = crate::rupic_space::is_daemon_running();
-            let conflicts = crate::rupic_space::detect_space_conflicts();
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(i18n::t("当前状态：", "Status: "))
-                        .size(11.5)
-                        .color(theme::text_muted()),
-                );
-                if space_running {
-                    ui.label(
-                        egui::RichText::new(i18n::t("运行中", "Running"))
-                            .size(11.5)
-                            .color(Color32::from_rgb(74, 222, 128)),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new(i18n::t("未运行", "Stopped"))
-                            .size(11.5)
-                            .color(theme::text_muted()),
-                    );
-                }
-            });
-            if !conflicts.is_empty() {
-                let joined = conflicts.join(", ");
-                ui.label(
-                    egui::RichText::new(if i18n::is_english() {
-                        format!("Detected {joined}: image files only coexistence mode")
-                    } else {
-                        format!("检测到 {joined} 正在运行，已启用仅接管图片共存模式")
-                    })
-                    .size(11.0)
-                    .color(Color32::from_rgb(245, 158, 11)),
-                );
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if theme::pill_button(
-                    ui,
-                    i18n::t("启动 RuPic Space", "Start RuPic Space"),
-                    !space_running,
-                )
-                .clicked()
-                {
-                    match crate::rupic_space::spawn_daemon() {
-                        Ok(()) => {
-                            *status_msg = Some(
-                                i18n::t("已启动 RuPic Space", "RuPic Space started").to_owned(),
-                            )
-                        }
-                        Err(e) => *status_msg = Some(e),
-                    }
-                }
-                if theme::pill_button(
-                    ui,
-                    i18n::t("停止 RuPic Space", "Stop RuPic Space"),
-                    false,
-                )
-                .clicked()
-                {
-                    crate::rupic_space::stop_daemon();
-                    *status_msg =
-                        Some(i18n::t("已停止 RuPic Space", "RuPic Space stopped").to_owned());
-                }
-            });
 
             ui.add_space(12.0);
             ui.separator();
@@ -531,7 +966,7 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("已屏蔽的文件夹")
+                egui::RichText::new(i18n::tr(i18n::Tr::HiddenFolders))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
@@ -539,7 +974,7 @@ pub fn show_settings_panel(
             ui.add_space(4.0);
             if hidden_dirs.is_empty() {
                 ui.label(
-                    egui::RichText::new("暂无已屏蔽的文件夹")
+                    egui::RichText::new(i18n::tr(i18n::Tr::NoHiddenFolders))
                         .size(11.5)
                         .color(theme::text_muted()),
                 );
@@ -558,7 +993,7 @@ pub fn show_settings_panel(
                             .truncate(),
                         )
                         .on_hover_tip(&disp);
-                        if theme::pill_button(ui, "恢复", false).clicked() {
+                        if theme::pill_button(ui, i18n::tr(i18n::Tr::Restore), false).clicked() {
                             restore_idx = Some(i);
                         }
                     });
@@ -574,7 +1009,7 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
-                egui::RichText::new("Windows 资源管理器右键菜单")
+                egui::RichText::new(i18n::tr(i18n::Tr::ExplorerContextMenu))
                     .size(12.5)
                     .strong()
                     .color(theme::text_primary()),
@@ -583,19 +1018,19 @@ pub fn show_settings_panel(
             let registered = win_shell::is_context_menu_registered();
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("当前状态：")
+                    egui::RichText::new(i18n::tr(i18n::Tr::StatusLabel))
                         .size(11.5)
                         .color(theme::text_muted()),
                 );
                 if registered {
                     ui.label(
-                        egui::RichText::new("已注册")
+                        egui::RichText::new(i18n::tr(i18n::Tr::Registered))
                             .size(11.5)
                             .color(Color32::from_rgb(74, 222, 128)),
                     );
                 } else {
                     ui.label(
-                        egui::RichText::new("未注册")
+                        egui::RichText::new(i18n::tr(i18n::Tr::NotRegistered))
                             .size(11.5)
                             .color(theme::text_muted()),
                     );
@@ -603,16 +1038,16 @@ pub fn show_settings_panel(
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if theme::pill_button(ui, "注册右键菜单", !registered).clicked() {
+                if theme::pill_button(ui, i18n::tr(i18n::Tr::RegisterMenu), !registered).clicked() {
                     match win_shell::register_context_menu() {
-                        Ok(()) => *status_msg = Some("已注册「在此处打开 RuPic」".to_owned()),
-                        Err(e) => *status_msg = Some(format!("注册失败：{e}")),
+                        Ok(()) => *status_msg = Some(i18n::t("已注册「在此处打开 RuPic」", "Registered 'Open RuPic Here'").to_owned()),
+                        Err(e) => *status_msg = Some(format!("{}{e}", i18n::t("注册失败：", "Register failed: "))),
                     }
                 }
-                if theme::pill_button(ui, "卸载右键菜单", false).clicked() {
+                if theme::pill_button(ui, i18n::tr(i18n::Tr::UnregisterMenu), false).clicked() {
                     match win_shell::unregister_context_menu() {
-                        Ok(()) => *status_msg = Some("已卸载右键菜单".to_owned()),
-                        Err(e) => *status_msg = Some(format!("卸载失败：{e}")),
+                        Ok(()) => *status_msg = Some(i18n::t("已卸载右键菜单", "Context menu unregistered").to_owned()),
+                        Err(e) => *status_msg = Some(format!("{}{e}", i18n::t("卸载失败：", "Unregister failed: "))),
                     }
                 }
             });

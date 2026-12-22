@@ -18,7 +18,7 @@ pub fn show_info_panel(
         return;
     }
 
-    let inner = egui::Window::new("图片信息 (I)")
+    let inner = egui::Window::new(i18n::t("图片信息 (I)", "Image Info (I)"))
         .collapsible(false)
         .resizable(false)
         .default_width(280.0)
@@ -35,7 +35,7 @@ pub fn show_info_panel(
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("未知文件");
+                .unwrap_or_else(|| i18n::tr(i18n::Tr::UnknownFile));
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(name)
