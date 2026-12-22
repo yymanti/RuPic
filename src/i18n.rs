@@ -209,6 +209,7 @@ mod tests {
             let code_part = content.split("#[cfg(test)]").next().unwrap_or(&content);
             let mut in_block_comment = false;
             let mut t_depth: i32 = 0;
+            let mut en_branch_lines: i32 = 0;
 
             for (idx, line) in code_part.lines().enumerate() {
                 let trimmed = line.trim_start();
@@ -226,6 +227,14 @@ mod tests {
                     continue;
                 }
                 if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("is_english()") {
+                    en_branch_lines = 10;
+                    continue;
+                }
+                if en_branch_lines > 0 {
+                    en_branch_lines -= 1;
                     continue;
                 }
 

@@ -838,7 +838,7 @@ pub fn show_browser(
                                 }
                             },
                         );
-                        if !search_query.is_empty() && ui.small_button("×").on_hover_tip("清除搜索").clicked() {
+                        if !search_query.is_empty() && ui.small_button("×").on_hover_tip(crate::i18n::t("清除搜索", "Clear")).clicked() {
                             search_query.clear();
                         }
                         let hint = if *search_scope == SearchScope::CurrentFolder {
@@ -927,7 +927,7 @@ pub fn show_browser(
                     }
                     if current_dir.is_none() {
                         ui.add_space(12.0);
-                        if theme::pill_button(ui, "  打开文件夹  ", true).clicked() {
+                        if theme::pill_button(ui, crate::i18n::t("  打开文件夹  ", "  Open Folder  "), true).clicked() {
                             action.pick_folder = true;
                         }
                     }
@@ -1230,15 +1230,15 @@ pub fn show_browser(
                                 }
                                 ui.separator();
                             }
-                            if ui.button("在新窗口中打开").clicked() {
+                            if ui.button(crate::i18n::tr(crate::i18n::Tr::OpenNewWindow)).clicked() {
                                 action.open_new_window = Some(path.clone());
                                 ui.close_menu();
                             }
-                            if ui.button("复制图片").clicked() {
+                            if ui.button(crate::i18n::tr(crate::i18n::Tr::CopyImage)).clicked() {
                                 action.copy_image = Some(path.clone());
                                 ui.close_menu();
                             }
-                            if ui.button("复制图片路径").clicked() {
+                            if ui.button(crate::i18n::tr(crate::i18n::Tr::CopyImagePath)).clicked() {
                                 ctx.copy_text(path.to_string_lossy().into_owned());
                                 ui.close_menu();
                             }
@@ -1246,11 +1246,11 @@ pub fn show_browser(
                                 action.reveal_in_explorer = Some(path.clone());
                                 ui.close_menu();
                             }
-                            if is_cloud && ui.button("从云端下载此图片").clicked() {
+                            if is_cloud && ui.button(crate::i18n::tr(crate::i18n::Tr::DownloadCloud)).clicked() {
                                 action.download_cloud = Some(path.clone());
                                 ui.close_menu();
                             }
-                            if ui.button("设为壁纸").clicked() {
+                            if ui.button(crate::i18n::tr(crate::i18n::Tr::SetWallpaper)).clicked() {
                                 action.set_wallpaper = Some(path.clone());
                                 ui.close_menu();
                             }
@@ -1261,7 +1261,7 @@ pub fn show_browser(
                                     ui.close_menu();
                                 }
                             } else if ai_providers.len() > 1 {
-                                ui.menu_button("调用 AI 模型", |ui| {
+                                ui.menu_button(crate::i18n::tr(crate::i18n::Tr::CallAiModel), |ui| {
                                     for (idx, name) in ai_providers {
                                         if ui.button(name).clicked() {
                                             action.ai_vision_single = Some((path.clone(), *idx));
@@ -1270,12 +1270,12 @@ pub fn show_browser(
                                     }
                                 });
                             }
-                            if ui.button("属性").clicked() {
+                            if ui.button(crate::i18n::tr(crate::i18n::Tr::Properties)).clicked() {
                                 action.show_properties = Some(path.clone());
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("删除至回收站").clicked() {
+                            if ui.button(crate::i18n::tr(crate::i18n::Tr::DeleteToRecycle)).clicked() {
                                 action.delete_path = Some(path.clone());
                                 ui.close_menu();
                             }

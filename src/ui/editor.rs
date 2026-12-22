@@ -905,7 +905,7 @@ pub fn show_edit_floating_bars(
                         if tool_btn(ui, false, true, |p, r, fg| {
                             draw_arc_arrow(p, r.center(), 5.8, false, fg);
                         })
-                        .on_hover_tip("逆时针旋转 90°")
+                        .on_hover_tip(crate::i18n::t("逆时针旋转 90°", "Rotate CCW 90°"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -915,7 +915,7 @@ pub fn show_edit_floating_bars(
                         if tool_btn(ui, false, true, |p, r, fg| {
                             draw_arc_arrow(p, r.center(), 5.8, true, fg);
                         })
-                        .on_hover_tip("顺时针旋转 90°")
+                        .on_hover_tip(crate::i18n::t("顺时针旋转 90°", "Rotate CW 90°"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -930,7 +930,7 @@ pub fn show_edit_floating_bars(
                             p.line_segment([Pos2::new(c.x - 2.5, c.y - 5.5), Pos2::new(c.x - 2.5, c.y + 2.5)], s);
                             p.line_segment([Pos2::new(c.x - 2.5, c.y + 2.5), Pos2::new(c.x + 5.5, c.y + 2.5)], s);
                         })
-                        .on_hover_tip("裁切")
+                        .on_hover_tip(crate::i18n::t("裁切", "Crop"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -951,7 +951,7 @@ pub fn show_edit_floating_bars(
                                 Stroke::new(1.6_f32, fg),
                             );
                         })
-                        .on_hover_tip("线条")
+                        .on_hover_tip(crate::i18n::t("线条", "Line"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -970,7 +970,7 @@ pub fn show_edit_floating_bars(
                             p.line_segment([tip, Pos2::new(tip.x - 4.5, tip.y + 0.5)], s);
                             p.line_segment([tip, Pos2::new(tip.x - 0.5, tip.y + 4.5)], s);
                         })
-                        .on_hover_tip("箭头")
+                        .on_hover_tip(crate::i18n::t("箭头", "Arrow"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -989,7 +989,7 @@ pub fn show_edit_floating_bars(
                                 egui::StrokeKind::Inside,
                             );
                         })
-                        .on_hover_tip("形状")
+                        .on_hover_tip(crate::i18n::t("形状", "Shape"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -1010,7 +1010,7 @@ pub fn show_edit_floating_bars(
                             ];
                             p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, fg)));
                         })
-                        .on_hover_tip("涂鸦")
+                        .on_hover_tip(crate::i18n::t("涂鸦", "Brush"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -1036,7 +1036,7 @@ pub fn show_edit_floating_bars(
                                 s,
                             );
                         })
-                        .on_hover_tip("橡皮擦（擦除标注）")
+                        .on_hover_tip(crate::i18n::t("橡皮擦（擦除标注）", "Eraser"))
                         .clicked()
                         {
                             session.clear_draft();
@@ -1076,7 +1076,7 @@ pub fn show_edit_floating_bars(
                             p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x - 1.5, c.y - 3.5)], s);
                             p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x - 1.5, c.y + 3.5)], s);
                         })
-                        .on_hover_tip("撤销 (Ctrl+Z)")
+                        .on_hover_tip(crate::i18n::t("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"))
                         .clicked()
                         {
                             session.undo(ctx);
@@ -1089,7 +1089,7 @@ pub fn show_edit_floating_bars(
                             p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x + 1.5, c.y - 3.5)], s);
                             p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x + 1.5, c.y + 3.5)], s);
                         })
-                        .on_hover_tip("重做 (Ctrl+Y)")
+                        .on_hover_tip(crate::i18n::t("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"))
                         .clicked()
                         {
                             session.redo(ctx);
@@ -1102,7 +1102,7 @@ pub fn show_edit_floating_bars(
                             p.line_segment([c, Pos2::new(c.x, c.y - 3.2)], s);
                             p.line_segment([c, Pos2::new(c.x + 2.6, c.y + 1.4)], s);
                         })
-                        .on_hover_tip("操作记录")
+                        .on_hover_tip(crate::i18n::t("操作记录", "History"))
                         .clicked()
                         {
                             session.show_history = !session.show_history;
@@ -1130,7 +1130,7 @@ pub fn show_edit_floating_bars(
                             [Pos2::new(sr.center().x, sr.center().y - 3.6), Pos2::new(sr.center().x, sr.center().y + 3.6)],
                             white_s,
                         );
-                        if sresp.on_hover_tip("另存为").clicked() {
+                        if sresp.on_hover_tip(crate::i18n::t("另存为", "Save As")).clicked() {
                             let default_name = session
                                 .path
                                 .file_name()
@@ -1164,7 +1164,7 @@ pub fn show_edit_floating_bars(
                             [Pos2::new(or.center().x - 3.6, or.center().y + 1.8), Pos2::new(or.center().x + 3.6, or.center().y + 1.8)],
                             white_s,
                         );
-                        if oresp.on_hover_tip("覆盖保存").clicked() {
+                        if oresp.on_hover_tip(crate::i18n::t("覆盖保存", "Save")).clicked() {
                             match session.save_to(&session.path) {
                                 Ok(()) => {
                                     session.status_msg = Some("已保存".to_owned());
@@ -1191,7 +1191,7 @@ pub fn show_edit_floating_bars(
                             [Pos2::new(er.center().x + d, er.center().y - d), Pos2::new(er.center().x - d, er.center().y + d)],
                             white_s,
                         );
-                        if eresp.on_hover_tip("退出编辑 (Esc)").clicked() {
+                        if eresp.on_hover_tip(crate::i18n::t("退出编辑 (Esc)", "Exit Edit (Esc)")).clicked() {
                             action.exit = true;
                         }
                     });
@@ -1344,7 +1344,7 @@ pub fn show_edit_floating_bars(
                                     let c = r.center();
                                     p.line_segment([Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)], Stroke::new(1.6_f32, fg));
                                 })
-                                .on_hover_tip("实线")
+                                .on_hover_tip(crate::i18n::t("实线", "Solid"))
                                 .clicked()
                                 {
                                     session.line_style = LineStyle::Solid;
@@ -1355,7 +1355,7 @@ pub fn show_edit_floating_bars(
                                     p.line_segment([Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x - 2.0, c.y)], s);
                                     p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x + 6.0, c.y)], s);
                                 })
-                                .on_hover_tip("虚线")
+                                .on_hover_tip(crate::i18n::t("虚线", "Dashed"))
                                 .clicked()
                                 {
                                     session.line_style = LineStyle::Dashed;
@@ -1366,7 +1366,7 @@ pub fn show_edit_floating_bars(
                                         p.circle_filled(Pos2::new(c.x + dx, c.y), 1.4, fg);
                                     }
                                 })
-                                .on_hover_tip("点线")
+                                .on_hover_tip(crate::i18n::t("点线", "Dotted"))
                                 .clicked()
                                 {
                                     session.line_style = LineStyle::Dotted;
@@ -1376,7 +1376,7 @@ pub fn show_edit_floating_bars(
                                 if tool_btn(ui, session.shape_kind == ShapeKind::Rect, true, |p, r, fg| {
                                     p.rect_stroke(Rect::from_center_size(r.center(), Vec2::new(11.0, 9.0)), CornerRadius::ZERO, Stroke::new(1.4_f32, fg), egui::StrokeKind::Inside);
                                 })
-                                .on_hover_tip("矩形")
+                                .on_hover_tip(crate::i18n::t("矩形", "Rectangle"))
                                 .clicked()
                                 {
                                     session.shape_kind = ShapeKind::Rect;
@@ -1384,7 +1384,7 @@ pub fn show_edit_floating_bars(
                                 if tool_btn(ui, session.shape_kind == ShapeKind::RoundedRect, true, |p, r, fg| {
                                     p.rect_stroke(Rect::from_center_size(r.center(), Vec2::new(11.0, 9.0)), CornerRadius::same(3), Stroke::new(1.4_f32, fg), egui::StrokeKind::Inside);
                                 })
-                                .on_hover_tip("圆角矩形")
+                                .on_hover_tip(crate::i18n::t("圆角矩形", "Rounded Rect"))
                                 .clicked()
                                 {
                                     session.shape_kind = ShapeKind::RoundedRect;
@@ -1392,7 +1392,7 @@ pub fn show_edit_floating_bars(
                                 if tool_btn(ui, session.shape_kind == ShapeKind::Ellipse, true, |p, r, fg| {
                                     p.circle_stroke(r.center(), 5.5, Stroke::new(1.4_f32, fg));
                                 })
-                                .on_hover_tip("椭圆")
+                                .on_hover_tip(crate::i18n::t("椭圆", "Ellipse"))
                                 .clicked()
                                 {
                                     session.shape_kind = ShapeKind::Ellipse;
@@ -1747,7 +1747,7 @@ pub fn handle_and_paint_canvas_overlay(
                                 p.line_segment([Pos2::new(c.x - 5.0, c.y + 0.5), Pos2::new(c.x - 1.5, c.y + 4.2)], s);
                                 p.line_segment([Pos2::new(c.x - 1.5, c.y + 4.2), Pos2::new(c.x + 5.2, c.y - 4.0)], s);
                             })
-                            .on_hover_tip("应用裁切")
+                            .on_hover_tip(crate::i18n::t("应用裁切", "Apply Crop"))
                             .clicked()
                             {
                                 apply = true;
@@ -1759,7 +1759,7 @@ pub fn handle_and_paint_canvas_overlay(
                                 p.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], s);
                                 p.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], s);
                             })
-                            .on_hover_tip("取消")
+                            .on_hover_tip(crate::i18n::t("取消", "Cancel"))
                             .clicked()
                             {
                                 cancel = true;
@@ -1813,7 +1813,7 @@ pub fn show_history_panel(ctx: &egui::Context, session: &mut EditSession) {
             ui.set_max_width(160.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("操作记录")
+                    egui::RichText::new(crate::i18n::t("操作记录", "History"))
                         .size(12.0)
                         .strong()
                         .color(theme::text_primary()),
@@ -1845,7 +1845,7 @@ pub fn show_history_panel(ctx: &egui::Context, session: &mut EditSession) {
                     ui.painter().text(
                         Pos2::new(r0.left() + 6.0, r0.center().y),
                         egui::Align2::LEFT_CENTER,
-                        "0. 原图",
+                        crate::i18n::t("0. 原图", "0. Original"),
                         egui::FontId::proportional(11.5),
                         if session.cursor == 0 { Color32::WHITE } else { theme::text_primary() },
                     );
@@ -1869,7 +1869,7 @@ pub fn show_history_panel(ctx: &egui::Context, session: &mut EditSession) {
                                 egui::Id::new(("edit_hist_x", i)),
                                 Sense::click(),
                             )
-                            .on_hover_tip("移除此操作");
+                            .on_hover_tip(crate::i18n::t("移除此操作", "Remove op"));
 
                         if is_cur {
                             ui.painter().rect_filled(row_rect, CornerRadius::same(5), theme::accent_bg());
