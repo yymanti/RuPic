@@ -7,7 +7,7 @@
 
 #define MyAppName "RuPic"
 #define MyAppPublisher "RuPic"
-#define MyAppURL "https://github.com/your-username/RuPic"
+#define MyAppURL "https://github.com/yymanti/RuPic"
 #define MyAppExeName "rupic.exe"
 
 [Setup]
