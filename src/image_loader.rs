@@ -20,11 +20,45 @@ pub struct ExifSummary {
     pub orientation: u32,
 }
 
+pub const MAX_SAFE_TEXTURE_EDGE: u32 = 8192;
+pub const MAX_SAFE_TEXTURE_PIXELS: u64 = 32_000_000;
+pub const MAX_ORIG_RETAIN_PIXELS: u64 = 250_000_000;
+
+/// 计算安全的显示尺寸上限（同时受最大边长与总像素数限制，避免超出 GPU 纹理与 staging buffer 限制）
+pub fn compute_safe_display_edge(
+    width: u32,
+    height: u32,
+    max_edge: u32,
+    max_pixels: u64,
+) -> Option<u32> {
+    if width == 0 || height == 0 || max_edge == 0 {
+        return None;
+    }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    let max_dim = width.max(height);
+    let edge_from_pixels = if pixels > max_pixels && max_pixels > 0 {
+        let scale = (max_pixels as f64 / pixels as f64).sqrt();
+        ((max_dim as f64) * scale).floor().max(1.0) as u32
+    } else {
+        max_dim
+    };
+    let target = max_edge.min(edge_from_pixels);
+    if max_dim > target {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
     pub rgba: Vec<u8>,
+    /// 超大图降采样前的原始 RGBA8 像素（仅在总像素 ≤ MAX_ORIG_RETAIN_PIXELS 时保留，供局部 1:1 放大查看）
+    pub orig_rgba: Option<Vec<u8>>,
     /// 动图（GIF/WebP）多帧序列：(RGBA8 像素, 帧延迟 ms)；静态图为空
     pub frames: Vec<(Vec<u8>, u32)>,
     pub page_count: usize,
@@ -34,6 +68,60 @@ pub struct DecodedImage {
     pub modified_display: Option<String>,
     pub exif: ExifSummary,
     pub icc_profile: Option<String>,
+}
+
+impl DecodedImage {
+    /// 从原始像素缓冲区按归一化区域 [u0, v0, u1, v1] 裁切 1:1 局部细节，输出尺寸不超过 max_out_edge
+    pub fn crop_orig_region(
+        &self,
+        norm_rect: [f32; 4],
+        max_out_edge: u32,
+    ) -> Option<(u32, u32, Vec<u8>, [f32; 4])> {
+        let orig = self.orig_rgba.as_ref()?;
+        let ow = self.orig_width;
+        let oh = self.orig_height;
+        if ow == 0 || oh == 0 || max_out_edge == 0 {
+            return None;
+        }
+        let u0 = norm_rect[0].clamp(0.0, 1.0);
+        let v0 = norm_rect[1].clamp(0.0, 1.0);
+        let u1 = norm_rect[2].clamp(u0, 1.0);
+        let v1 = norm_rect[3].clamp(v0, 1.0);
+        let x0 = (u0 * ow as f32).floor() as u32;
+        let y0 = (v0 * oh as f32).floor() as u32;
+        let x1 = ((u1 * ow as f32).ceil() as u32).clamp(x0.saturating_add(1), ow);
+        let y1 = ((v1 * oh as f32).ceil() as u32).clamp(y0.saturating_add(1), oh);
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        let src_stride = (ow as usize).saturating_mul(4);
+        let row_bytes = (cw as usize).saturating_mul(4);
+        let mut out = Vec::with_capacity(row_bytes.saturating_mul(ch as usize));
+        for y in y0..y1 {
+            let start = (y as usize)
+                .saturating_mul(src_stride)
+                .saturating_add((x0 as usize).saturating_mul(4));
+            let end = start.saturating_add(row_bytes);
+            if end > orig.len() {
+                return None;
+            }
+            out.extend_from_slice(&orig[start..end]);
+        }
+        let (final_w, final_h, final_rgba) = if cw.max(ch) > max_out_edge {
+            downscale_rgba_fast(cw, ch, &out, max_out_edge)
+        } else {
+            (cw, ch, out)
+        };
+        let actual_norm = [
+            x0 as f32 / ow as f32,
+            y0 as f32 / oh as f32,
+            x1 as f32 / ow as f32,
+            y1 as f32 / oh as f32,
+        ];
+        Some((final_w, final_h, final_rgba, actual_norm))
+    }
 }
 
 fn format_system_time(time: std::time::SystemTime) -> Option<String> {
@@ -64,15 +152,22 @@ fn format_system_time(time: std::time::SystemTime) -> Option<String> {
 /// 对 4K/8K 大图缩略图生成提速 10–20 倍
 pub fn downscale_rgba_fast(width: u32, height: u32, rgba: &[u8], max_edge: u32) -> (u32, u32, Vec<u8>) {
     let max_dim = width.max(height);
-    if max_dim <= max_edge || width == 0 || height == 0 {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if max_dim <= max_edge || width == 0 || height == 0 || max_edge == 0 || rgba.len() < expected {
         return (width, height, rgba.to_vec());
     }
 
-    let step = (max_dim / (max_edge * 2)).max(1) as usize;
+    let step = (max_dim / max_edge.saturating_mul(2).max(1)).max(1) as usize;
     let (sw, sh, buf) = if step > 1 {
         let nw = (width as usize).div_ceil(step) as u32;
         let nh = (height as usize).div_ceil(step) as u32;
-        let mut sub = Vec::with_capacity((nw * nh * 4) as usize);
+        let mut sub = Vec::with_capacity(
+            (nw as usize)
+                .saturating_mul(nh as usize)
+                .saturating_mul(4),
+        );
         let row_stride = width as usize * 4;
         for y in 0..nh as usize {
             let sy = (y * step).min(height as usize - 1);
@@ -777,7 +872,10 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
             return Ok(DecodedImage {
                 width: w,
                 height: h,
+                orig_width: w,
+                orig_height: h,
                 rgba: first,
+                orig_rgba: None,
                 frames,
                 page_count: 1,
                 current_page: 0,
@@ -796,7 +894,10 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
         return Ok(DecodedImage {
             width,
             height,
+            orig_width: width,
+            orig_height: height,
             rgba,
+            orig_rgba: None,
             frames: Vec::new(),
             page_count: 1,
             current_page: 0,
@@ -859,7 +960,7 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
 
     let oriented = apply_orientation(raw_img, exif.orientation);
     let rgba = oriented.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    let (orig_width, orig_height) = rgba.dimensions();
     let mut rgba_raw = rgba.into_raw();
     let icc_profile = if let Some(ref bytes) = icc_bytes {
         let desc = crate::color_mgmt::parse_icc_description(bytes);
@@ -869,10 +970,26 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
         None
     };
 
+    let (width, height, rgba_raw, orig_rgba) = if let Some(safe_edge) = compute_safe_display_edge(
+        orig_width,
+        orig_height,
+        MAX_SAFE_TEXTURE_EDGE,
+        MAX_SAFE_TEXTURE_PIXELS,
+    ) {
+        let (dw, dh, scaled) = downscale_rgba_fast(orig_width, orig_height, &rgba_raw, safe_edge);
+        let retain = (orig_width as u64).saturating_mul(orig_height as u64) <= MAX_ORIG_RETAIN_PIXELS;
+        (dw, dh, scaled, if retain { Some(rgba_raw) } else { None })
+    } else {
+        (orig_width, orig_height, rgba_raw, None)
+    };
+
     Ok(DecodedImage {
         width,
         height,
+        orig_width,
+        orig_height,
         rgba: rgba_raw,
+        orig_rgba,
         frames: Vec::new(),
         page_count,
         current_page,
@@ -1014,6 +1131,49 @@ mod tests {
         assert_eq!(d2.current_page, 1);
         assert_eq!(&d2.rgba[0..4], &[0, 0, 255, 255]);
         let _ = std::fs::remove_file(p_mp);
+    }
+
+    #[test]
+    fn test_crop_orig_region() {
+        let img = DecodedImage {
+            width: 4,
+            height: 4,
+            orig_width: 4,
+            orig_height: 4,
+            rgba: vec![0; 4 * 4 * 4],
+            orig_rgba: Some(vec![255; 4 * 4 * 4]),
+            frames: Vec::new(),
+            page_count: 1,
+            current_page: 0,
+            format_name: "PNG".to_owned(),
+            file_size: 64,
+            modified_display: None,
+            exif: ExifSummary::default(),
+            icc_profile: None,
+        };
+        let (w, h, buf, norm) = img.crop_orig_region([0.25, 0.25, 0.75, 0.75], 2048).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(buf.len(), 2 * 2 * 4);
+        assert!((norm[0] - 0.25).abs() < 1e-4 && (norm[2] - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_compute_safe_display_edge() {
+        assert_eq!(
+            compute_safe_display_edge(1920, 1080, MAX_SAFE_TEXTURE_EDGE, MAX_SAFE_TEXTURE_PIXELS),
+            None
+        );
+        assert_eq!(
+            compute_safe_display_edge(16384, 1000, MAX_SAFE_TEXTURE_EDGE, MAX_SAFE_TEXTURE_PIXELS),
+            Some(8192)
+        );
+        let huge = compute_safe_display_edge(
+            12000,
+            12000,
+            MAX_SAFE_TEXTURE_EDGE,
+            MAX_SAFE_TEXTURE_PIXELS,
+        );
+        assert!(huge.is_some() && huge.unwrap() < 8192);
     }
 
     #[test]

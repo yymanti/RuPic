@@ -84,7 +84,11 @@ impl ImageCache {
                         },
                     }
                 };
-                let result = image_loader::load_image(&key.path, key.page).map(Arc::new);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    image_loader::load_image(&key.path, key.page)
+                }))
+                .unwrap_or_else(|_| Err("解码异常（文件可能损坏或过大）".to_owned()))
+                .map(Arc::new);
                 let _ = tx.send(DecodeEvent::FullReady { key, result });
             });
         }
@@ -112,7 +116,10 @@ impl ImageCache {
                         });
                         continue;
                     }
-                    let result = image_loader::load_thumbnail(&path, THUMB_MAX_EDGE);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        image_loader::load_thumbnail(&path, THUMB_MAX_EDGE)
+                    }))
+                    .unwrap_or_else(|_| Err("缩略图解码异常".to_owned()));
                     if let Ok((w, h, ref rgba)) = result {
                         crate::thumb_disk_cache::save(&path, w, h, rgba);
                     }
@@ -189,10 +196,13 @@ impl ImageCache {
                                 }
                             }
 
-                            let bytes = img.rgba.len();
+                            let bytes = img.rgba.len()
+                                + img.orig_rgba.as_ref().map_or(0, Vec::len);
                             self.full_errors.remove(&key);
                             if let Some(prev) = self.full_entries.insert(key.clone(), img) {
-                                self.full_bytes = self.full_bytes.saturating_sub(prev.rgba.len());
+                                let prev_bytes = prev.rgba.len()
+                                    + prev.orig_rgba.as_ref().map_or(0, Vec::len);
+                                self.full_bytes = self.full_bytes.saturating_sub(prev_bytes);
                             }
                             self.full_bytes += bytes;
                             self.touch_full(&key);

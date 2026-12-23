@@ -1142,3 +1142,239 @@ pub fn apply_win11_round_by_title(title: &str) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn apply_win11_round_by_title(_title: &str) {}
+
+pub const COMMON_IMAGE_EXTS: &[&str] = &[
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".ico", ".tif", ".tiff", ".avif", ".heic",
+    ".heif",
+];
+
+pub const PRO_IMAGE_EXTS: &[&str] = &[
+    ".psd", ".svg", ".jxl", ".dng", ".cr2", ".nef", ".arw", ".orf", ".rw2", ".pef", ".raf", ".srw",
+];
+
+#[cfg(target_os = "windows")]
+pub fn get_associated_exts() -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegEnumValueW(
+            h_key: isize,
+            dw_index: u32,
+            lp_value_name: *mut u16,
+            lpcch_value_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const ERROR_SUCCESS: i32 = 0;
+
+    let sub: Vec<u16> = OsStr::new(r"Software\RuPic\Capabilities\FileAssociations")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut hkey: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+    {
+        return COMMON_IMAGE_EXTS.iter().map(|s| (*s).to_owned()).collect();
+    }
+
+    let mut out = HashSet::new();
+    let mut index = 0u32;
+    loop {
+        let mut name_buf = [0u16; 64];
+        let mut name_len = name_buf.len() as u32;
+        let res = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if res != ERROR_SUCCESS {
+            break;
+        }
+        let s = String::from_utf16_lossy(&name_buf[..name_len as usize]).to_ascii_lowercase();
+        if !s.is_empty() {
+            out.insert(s);
+        }
+        index += 1;
+    }
+    unsafe { RegCloseKey(hkey) };
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_associated_exts() -> std::collections::HashSet<String> {
+    COMMON_IMAGE_EXTS.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_file_associations(selected_exts: &[String]) -> Result<(), String> {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const core::ffi::c_void,
+            dw_item2: *const core::ffi::c_void,
+        );
+    }
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const KEY_WRITE: u32 = 0x0002_0006;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+
+    let wide = |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() };
+    let set_sz = |hkey: isize, name: Option<&str>, val: &str| {
+        let nw = name.map(wide);
+        let vw = wide(val);
+        let len = (vw.len() * 2) as u32;
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                nw.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                0,
+                REG_SZ,
+                vw.as_ptr().cast(),
+                len,
+            )
+        };
+    };
+    let open_write = |subkey: &str| -> Result<isize, String> {
+        let sw = wide(subkey);
+        let mut h: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sw.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_WRITE,
+                ptr::null(),
+                &mut h,
+                ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(h)
+        } else {
+            Err(format!("RegCreateKeyExW failed ({rc})"))
+        }
+    };
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_str = exe.to_string_lossy();
+
+    let h = open_write(r"Software\Classes\RuPic.Image")?;
+    set_sz(h, None, "RuPic Image");
+    unsafe { RegCloseKey(h) };
+    let h = open_write(r"Software\Classes\RuPic.Image\DefaultIcon")?;
+    set_sz(h, None, &format!("\"{exe_str}\",0"));
+    unsafe { RegCloseKey(h) };
+    let h = open_write(r"Software\Classes\RuPic.Image\shell\open\command")?;
+    set_sz(h, None, &format!("\"{exe_str}\" \"%1\""));
+    unsafe { RegCloseKey(h) };
+
+    let h = open_write(r"Software\RuPic\Capabilities")?;
+    set_sz(h, Some("ApplicationName"), "RuPic");
+    set_sz(h, Some("ApplicationDescription"), "Fast Native Rust Image Viewer");
+    unsafe { RegCloseKey(h) };
+
+    let h = open_write(r"Software\RegisteredApplications")?;
+    set_sz(h, Some("RuPic"), r"Software\RuPic\Capabilities");
+    unsafe { RegCloseKey(h) };
+
+    let chosen: HashSet<String> = selected_exts
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let cap_h = open_write(r"Software\RuPic\Capabilities\FileAssociations")?;
+    for ext in COMMON_IMAGE_EXTS.iter().chain(PRO_IMAGE_EXTS.iter()) {
+        let ew = wide(ext);
+        let owp = open_write(&format!(r"Software\Classes\{ext}\OpenWithProgids"))?;
+        let prog_w = wide("RuPic.Image");
+        if chosen.contains(*ext) {
+            set_sz(cap_h, Some(ext), "RuPic.Image");
+            set_sz(owp, Some("RuPic.Image"), "");
+        } else {
+            unsafe {
+                RegDeleteValueW(cap_h, ew.as_ptr());
+                RegDeleteValueW(owp, prog_w.as_ptr());
+            }
+        }
+        unsafe { RegCloseKey(owp) };
+    }
+    unsafe {
+        RegCloseKey(cap_h);
+        SHChangeNotify(0x0800_0000, 0, ptr::null(), ptr::null());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_file_associations(_selected_exts: &[String]) -> Result<(), String> {
+    Err("Windows only".to_owned())
+}
+
+pub fn open_windows_default_apps() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("ms-settings:defaultapps")
+            .spawn();
+    }
+}

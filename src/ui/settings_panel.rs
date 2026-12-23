@@ -1009,6 +1009,88 @@ pub fn show_settings_panel(
             ui.add_space(8.0);
 
             ui.label(
+                egui::RichText::new(i18n::t("文件格式默认打开", "File Format Associations"))
+                    .size(12.5)
+                    .strong()
+                    .color(theme::text_primary()),
+            );
+            ui.add_space(4.0);
+            let assoc_id = egui::Id::new("rupic_file_assoc_set");
+            let mut assoc_set: std::collections::HashSet<String> = ctx
+                .data(|d| d.get_temp(assoc_id))
+                .unwrap_or_else(win_shell::get_associated_exts);
+            ui.label(
+                egui::RichText::new(i18n::t("常见格式（默认推荐）", "Common Formats (Recommended)"))
+                    .size(11.0)
+                    .color(theme::text_muted()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for &ext in win_shell::COMMON_IMAGE_EXTS {
+                    let sel = assoc_set.contains(ext);
+                    if theme::pill_button(ui, ext, sel).clicked() {
+                        if sel {
+                            assoc_set.remove(ext);
+                        } else {
+                            assoc_set.insert(ext.to_owned());
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(i18n::t("专业与 RAW 格式（默认不勾选）", "Pro & RAW Formats"))
+                    .size(11.0)
+                    .color(theme::text_muted()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for &ext in win_shell::PRO_IMAGE_EXTS {
+                    let sel = assoc_set.contains(ext);
+                    if theme::pill_button(ui, ext, sel).clicked() {
+                        if sel {
+                            assoc_set.remove(ext);
+                        } else {
+                            assoc_set.insert(ext.to_owned());
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::pill_button(ui, i18n::t("应用关联", "Apply"), true).clicked() {
+                    let list: Vec<String> = assoc_set.iter().cloned().collect();
+                    match win_shell::apply_file_associations(&list) {
+                        Ok(()) => {
+                            *status_msg = Some(
+                                i18n::t(
+                                    "已更新文件格式关联（可在系统默认应用中设为主看图器）",
+                                    "File associations updated (set default in Windows Settings)",
+                                )
+                                .to_owned(),
+                            );
+                        }
+                        Err(e) => *status_msg = Some(e),
+                    }
+                }
+                if theme::pill_button(ui, i18n::t("仅选常见", "Common Only"), false).clicked() {
+                    assoc_set = win_shell::COMMON_IMAGE_EXTS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect();
+                }
+                if theme::pill_button(ui, i18n::t("系统默认应用", "Default Apps"), false).clicked()
+                {
+                    win_shell::open_windows_default_apps();
+                }
+            });
+            ctx.data_mut(|d| d.insert_temp(assoc_id, assoc_set));
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label(
                 egui::RichText::new(i18n::tr(i18n::Tr::ExplorerContextMenu))
                     .size(12.5)
                     .strong()

@@ -68,7 +68,7 @@ pub fn show_info_panel(
                         ui.end_row();
 
                         ui.label(egui::RichText::new(i18n::t("分辨率", "Dimensions")).color(theme::text_muted()));
-                        ui.label(format!("{} × {}", d.width, d.height));
+                        ui.label(format!("{} × {}", d.orig_width, d.orig_height));
                         ui.end_row();
 
                         ui.label(egui::RichText::new(i18n::t("文件大小", "Size")).color(theme::text_muted()));

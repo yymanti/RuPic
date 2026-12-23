@@ -34,6 +34,39 @@ enum WindowKind {
     StandaloneViewer,
 }
 
+fn upload_rgba_texture(
+    ctx: &egui::Context,
+    name: String,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<egui::TextureHandle> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if rgba.len() < expected {
+        return None;
+    }
+    let gpu_max = (ctx.input(|i| i.max_texture_side) as u32)
+        .clamp(2048, crate::image_loader::MAX_SAFE_TEXTURE_EDGE);
+    let color_img = if let Some(safe_edge) = crate::image_loader::compute_safe_display_edge(
+        width,
+        height,
+        gpu_max,
+        crate::image_loader::MAX_SAFE_TEXTURE_PIXELS,
+    ) {
+        let (nw, nh, scaled) =
+            crate::image_loader::downscale_rgba_fast(width, height, rgba, safe_edge);
+        egui::ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], &scaled)
+    } else {
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba[..expected])
+    };
+    Some(ctx.load_texture(name, color_img, egui::TextureOptions::LINEAR))
+}
+
 fn spawn_new_viewer_window(path: &Path) {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg(path).spawn();
@@ -1135,15 +1168,13 @@ impl RuPicApp {
                 self.anim_key = Some(key.clone());
                 self.anim_frame_idx = 0;
                 self.anim_last_step = std::time::Instant::now();
-                let ci = egui::ColorImage::from_rgba_unmultiplied(
-                    [img.width as usize, img.height as usize],
+                self.anim_texture = upload_rgba_texture(
+                    ctx,
+                    format!("anim:{}:{}", path.display(), self.current_page),
+                    img.width,
+                    img.height,
                     &img.frames[0].0,
                 );
-                self.anim_texture = Some(ctx.load_texture(
-                    format!("anim:{}:{}", path.display(), self.current_page),
-                    ci,
-                    egui::TextureOptions::LINEAR,
-                ));
             }
             let delay_ms = img.frames[self.anim_frame_idx].1;
             let elapsed = self.anim_last_step.elapsed().as_millis() as u64;
@@ -1169,17 +1200,15 @@ impl RuPicApp {
             return Some((key, tex.clone()));
         }
 
-        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-            [img.width as usize, img.height as usize],
-            &img.rgba,
-        );
-        let tex = ctx.load_texture(
+        let tex = upload_rgba_texture(
+            ctx,
             format!("full:{}:{}", path.display(), self.current_page),
-            color_img,
-            egui::TextureOptions::LINEAR,
-        );
+            img.width,
+            img.height,
+            &img.rgba,
+        )?;
 
-        if self.full_textures.len() >= 12 {
+        if self.full_textures.len() >= 6 {
             if let Some(evict_key) = self.full_textures.keys().find(|k| *k != &key).cloned() {
                 self.full_textures.remove(&evict_key);
             }
@@ -1207,16 +1236,19 @@ impl RuPicApp {
                 continue;
             }
             if let Some(img) = self.cache.get_full(path, 0) {
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                    [img.width as usize, img.height as usize],
-                    &img.rgba,
-                );
-                let tex = ctx.load_texture(
+                if (img.width as u64).saturating_mul(img.height as u64) > 8_000_000 {
+                    continue;
+                }
+                let Some(tex) = upload_rgba_texture(
+                    ctx,
                     format!("full:{}:0", path.display()),
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                );
-                if self.full_textures.len() >= 12 {
+                    img.width,
+                    img.height,
+                    &img.rgba,
+                ) else {
+                    continue;
+                };
+                if self.full_textures.len() >= 6 {
                     let active_path = self.files.get(self.current_index);
                     if let Some(evict_key) = self
                         .full_textures
@@ -1284,7 +1316,7 @@ impl RuPicApp {
                                 let mut parts = vec![
                                     d.format_name.clone(),
                                     theme::format_bytes(d.file_size),
-                                    format!("{} × {}", d.width, d.height),
+                                    format!("{} × {}", d.orig_width, d.orig_height),
                                 ];
                                 if let Some(ref dt) = d.modified_display {
                                     parts.push(dt.clone());

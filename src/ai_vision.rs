@@ -635,7 +635,7 @@ impl Default for AiVisionManager {
             copied_at: None,
             pending_paths: Vec::new(),
             queue: Vec::new(),
-            status: "待机".to_owned(),
+            status: crate::i18n::t("待机", "Idle").to_owned(),
             streaming_text: String::new(),
             custom_prompt: String::new(),
             chat_input: String::new(),
@@ -683,7 +683,7 @@ impl AiVisionManager {
                 .results_cache
                 .contains_key(&(paths[0].clone(), prov.model.clone()))
         {
-            self.status = "已加载缓存结果".to_owned();
+            self.status = crate::i18n::t("已加载缓存结果", "Cached result loaded").to_owned();
             return;
         }
         let prompt = if self.custom_prompt.trim().is_empty() {
@@ -740,20 +740,20 @@ impl AiVisionManager {
         self.queue.clear();
         self.active_path = None;
         self.active_model = None;
-        self.status = "已取消".to_owned();
+        self.status = crate::i18n::t("已取消", "Cancelled").to_owned();
         self.cancel_flag = Arc::new(AtomicBool::new(false));
     }
 
     pub fn unload_async(&mut self, endpoint: String, model: String) {
         self.last_loaded_local = None;
-        self.status = "正在释放模型占用...".to_owned();
+        self.status = crate::i18n::t("正在释放模型占用...", "Unloading model...").to_owned();
         let (host_port, _) = parse_http_endpoint(&endpoint);
         let tx = self.evt_tx.clone();
         std::thread::spawn(move || {
             let body = format!("{{\"model\":\"{}\"}}", json_escape(&model));
             match http_post_read_status(&host_port, "/models/unload", &body) {
                 Ok(code) if code >= 200 && code < 300 => {
-                    let _ = tx.send(AiEvent::Status("已释放模型占用".to_owned()));
+                    let _ = tx.send(AiEvent::Status(crate::i18n::t("已释放模型占用", "Model unloaded").to_owned()));
                 }
                 Ok(code) => {
                     let _ = tx.send(AiEvent::Status(format!("释放返回 HTTP {code}")));
@@ -775,12 +775,12 @@ impl AiVisionManager {
                     self.active_path = Some(p);
                     self.active_model = Some(m);
                     self.streaming_text.clear();
-                    self.status = "正在预处理图片...".to_owned();
+                    self.status = crate::i18n::t("正在预处理图片...", "Preprocessing image...").to_owned();
                 }
                 AiEvent::Delta(p, chunk, _is_chat) => {
                     if self.active_path.as_ref() == Some(&p) {
                         self.streaming_text.push_str(&chunk);
-                        self.status = "生成中...".to_owned();
+                        self.status = crate::i18n::t("生成中...", "Generating...").to_owned();
                     }
                 }
                 AiEvent::Done {
@@ -812,7 +812,9 @@ impl AiVisionManager {
                         self.active_model = None;
                     }
                     self.status = if self.queue.is_empty() {
-                        "已完成".to_owned()
+                        crate::i18n::t("已完成", "Done").to_owned()
+                    } else if crate::i18n::is_english() {
+                        format!("Done ({} left)", self.queue.len())
                     } else {
                         format!("已完成，队列剩余 {} 张", self.queue.len())
                     };
@@ -823,7 +825,7 @@ impl AiVisionManager {
                         self.active_path = None;
                         self.active_model = None;
                     }
-                    self.status = format!("失败：{err}");
+                    self.status = format!("{}{err}", crate::i18n::t("失败：", "Error: "));
                 }
             }
         }
@@ -904,7 +906,7 @@ fn auto_launch_llama_server(host_port: &str, tx: &Sender<AiEvent>) -> Result<(),
     if !Path::new(LLAMA_SERVER_EXE).is_file() {
         return Err(format!("未找到本地后端：{LLAMA_SERVER_EXE}"));
     }
-    let _ = tx.send(AiEvent::Status("正在唤醒本地视觉模型...".to_owned()));
+    let _ = tx.send(AiEvent::Status(crate::i18n::t("正在唤醒本地视觉模型...", "Starting local vision model...").to_owned()));
 
     let mut cmd = std::process::Command::new(LLAMA_SERVER_EXE);
     cmd.args([
@@ -1244,7 +1246,11 @@ fn stream_https_sse(
 
 fn run_single_job(job: AiJob, tx: &Sender<AiEvent>) {
     if let Some((old_hp, old_model)) = job.prev_local_to_unload.clone() {
-        let _ = tx.send(AiEvent::Status(format!("正在卸载旧模型 {old_model}...")));
+        let _ = tx.send(AiEvent::Status(if crate::i18n::is_english() {
+            format!("Unloading {old_model}...")
+        } else {
+            format!("正在卸载旧模型 {old_model}...")
+        }));
         let unload_body = format!("{{\"model\":\"{}\"}}", json_escape(&old_model));
         let _ = http_post_read_status(&old_hp, "/models/unload", &unload_body);
     }
@@ -1366,7 +1372,7 @@ fn run_single_job(job: AiJob, tx: &Sender<AiEvent>) {
         }
     };
 
-    let _ = tx.send(AiEvent::Status("读图中...".to_owned()));
+    let _ = tx.send(AiEvent::Status(crate::i18n::t("读图中...", "Analyzing image...").to_owned()));
 
     let mut full_content = String::new();
     if is_https {
