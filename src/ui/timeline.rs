@@ -81,6 +81,7 @@ pub struct TimelineAction {
     pub ai_vision_single: Option<(PathBuf, usize)>,
     pub ai_vision_batch: Option<(Vec<PathBuf>, usize)>,
     pub show_properties: Option<PathBuf>,
+    pub toggle_favorite: Option<PathBuf>,
     pub delete_path: Option<PathBuf>,
     pub delete_selected: bool,
     pub start_scan: bool,
@@ -187,10 +188,13 @@ pub fn show_timeline(
     ctx: &egui::Context,
     records: &[PhotoRecord],
     selected_paths: &HashSet<PathBuf>,
+    favorites: &HashSet<PathBuf>,
+    favorites_only: &mut bool,
     downloading_files: &HashMap<PathBuf, f32>,
     search_query: &mut String,
     search_scope: &mut SearchScope,
     focus_search: &mut bool,
+    search_reasons: &HashMap<PathBuf, String>,
     ai_providers: &[(usize, String)],
     time_tree: &mut TimeTreeState,
     scanner: &DeviceScanner,
@@ -221,6 +225,7 @@ pub fn show_timeline(
         ai_vision_single: None,
         ai_vision_batch: None,
         show_properties: None,
+        toggle_favorite: None,
         delete_path: None,
         delete_selected: false,
         start_scan: false,
@@ -843,6 +848,12 @@ pub fn show_timeline(
                             action.toggle_edit = true;
                         }
                     } else {
+                        if icons::star_filter_button(ui, *favorites_only)
+                            .on_hover_tip(crate::i18n::t("仅看收藏", "Favorites Only"))
+                            .clicked()
+                        {
+                            *favorites_only = !*favorites_only;
+                        }
                         let layout_resp =
                             icons::layout_selector_button(ui, *layout).on_hover_tip(crate::i18n::t("切换布局", "Switch Layout"));
                         let popup_id = ui.make_persistent_id("rupic_tl_layout_popup");
@@ -1096,12 +1107,12 @@ pub fn show_timeline(
 
                 // 后续图库在右侧剩余区域内渲染
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(gallery_rect), |ui| {
-                    render_timeline_gallery(ui, ctx, records, selected_paths, downloading_files, ai_providers, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
+                    render_timeline_gallery(ui, ctx, records, selected_paths, favorites, downloading_files, search_reasons, ai_providers, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
                 });
                 return;
             }
 
-            render_timeline_gallery(ui, ctx, records, selected_paths, downloading_files, ai_providers, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
+            render_timeline_gallery(ui, ctx, records, selected_paths, favorites, downloading_files, search_reasons, ai_providers, time_tree, layout, thumb_size, running, cache, thumb_textures, &mut action);
         });
 
     action
@@ -1113,7 +1124,9 @@ fn render_timeline_gallery(
     ctx: &egui::Context,
     records: &[PhotoRecord],
     selected_paths: &HashSet<PathBuf>,
+    favorites: &HashSet<PathBuf>,
     downloading_files: &HashMap<PathBuf, f32>,
+    search_reasons: &HashMap<PathBuf, String>,
     ai_providers: &[(usize, String)],
     time_tree: &mut TimeTreeState,
     layout: &mut GalleryLayout,
@@ -1384,6 +1397,9 @@ fn render_timeline_gallery(
                                     Pos2::new(rect.right(), rect.top()),
                                 );
                             }
+                            if favorites.contains(&rec.path) {
+                                icons::paint_star_badge(ui.painter(), rect.left_top());
+                            }
                             if let Some(&prog) = downloading_files.get(&rec.path) {
                                 let h = 4.0_f32;
                                 let track = Rect::from_min_max(
@@ -1404,6 +1420,11 @@ fn render_timeline_gallery(
                                 );
                                 ctx.request_repaint();
                             }
+                            let resp = if let Some(reason) = search_reasons.get(&rec.path) {
+                                resp.on_hover_tip(reason.as_str())
+                            } else {
+                                resp
+                            };
                             if resp.double_clicked() {
                                 action.open_path = Some(rec.path.clone());
                             } else if resp.clicked() {
@@ -1491,6 +1512,16 @@ fn render_timeline_gallery(
                                 }
                                 if ui.button(crate::i18n::tr(crate::i18n::Tr::SetWallpaper)).clicked() {
                                     action.set_wallpaper = Some(rec.path.clone());
+                                    ui.close_menu();
+                                }
+                                let is_fav = favorites.contains(&rec.path);
+                                let fav_label = if is_fav {
+                                    crate::i18n::t("取消收藏", "Remove from Favorites")
+                                } else {
+                                    crate::i18n::t("加入收藏", "Add to Favorites")
+                                };
+                                if ui.button(fav_label).clicked() {
+                                    action.toggle_favorite = Some(rec.path.clone());
                                     ui.close_menu();
                                 }
                                 if ai_providers.len() == 1 {

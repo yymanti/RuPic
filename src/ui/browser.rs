@@ -276,6 +276,7 @@ pub struct BrowserAction {
     pub ai_vision_batch: Option<(Vec<PathBuf>, usize)>,
     pub ai_vision_dir: Option<(PathBuf, usize)>,
     pub show_properties: Option<PathBuf>,
+    pub toggle_favorite: Option<PathBuf>,
     pub delete_path: Option<PathBuf>,
     pub delete_selected: bool,
     pub select_dir: Option<PathBuf>,
@@ -316,11 +317,14 @@ pub fn show_browser(
     files: &[PathBuf],
     current_index: usize,
     selected_paths: &HashSet<PathBuf>,
+    favorites: &HashSet<PathBuf>,
+    favorites_only: &mut bool,
     downloading_files: &HashMap<PathBuf, f32>,
     downloading_dirs: &HashSet<PathBuf>,
     search_query: &mut String,
     search_scope: &mut SearchScope,
     focus_search: &mut bool,
+    search_reasons: &HashMap<PathBuf, String>,
     ai_providers: &[(usize, String)],
     layout: &mut GalleryLayout,
     sort_by: &mut SortBy,
@@ -351,6 +355,7 @@ pub fn show_browser(
         ai_vision_batch: None,
         ai_vision_dir: None,
         show_properties: None,
+        toggle_favorite: None,
         delete_path: None,
         delete_selected: false,
         select_dir: None,
@@ -735,6 +740,12 @@ pub fn show_browser(
                             action.toggle_edit = true;
                         }
                     } else {
+                        if icons::star_filter_button(ui, *favorites_only)
+                            .on_hover_tip(crate::i18n::t("仅看收藏", "Favorites Only"))
+                            .clicked()
+                        {
+                            *favorites_only = !*favorites_only;
+                        }
                         let layout_resp = icons::layout_selector_button(ui, *layout)
                             .on_hover_tip(crate::i18n::t("切换布局", "Switch Layout"));
                         let popup_id = ui.make_persistent_id("rupic_layout_popup");
@@ -1147,6 +1158,9 @@ pub fn show_browser(
                                 Pos2::new(rect.right(), rect.top()),
                             );
                         }
+                        if favorites.contains(path) {
+                            icons::paint_star_badge(ui.painter(), rect.left_top());
+                        }
                         if let Some(&prog) = downloading_files.get(path) {
                             let h = 4.0_f32;
                             let track = Rect::from_min_max(
@@ -1167,6 +1181,11 @@ pub fn show_browser(
                             );
                             ctx.request_repaint();
                         }
+                        let resp = if let Some(reason) = search_reasons.get(path) {
+                            resp.on_hover_tip(reason.as_str())
+                        } else {
+                            resp
+                        };
                         if resp.double_clicked() {
                             action.open_index = Some(idx);
                         } else if resp.clicked() {
@@ -1252,6 +1271,16 @@ pub fn show_browser(
                             }
                             if ui.button(crate::i18n::tr(crate::i18n::Tr::SetWallpaper)).clicked() {
                                 action.set_wallpaper = Some(path.clone());
+                                ui.close_menu();
+                            }
+                            let is_fav = favorites.contains(path);
+                            let fav_label = if is_fav {
+                                crate::i18n::t("取消收藏", "Remove from Favorites")
+                            } else {
+                                crate::i18n::t("加入收藏", "Add to Favorites")
+                            };
+                            if ui.button(fav_label).clicked() {
+                                action.toggle_favorite = Some(path.clone());
                                 ui.close_menu();
                             }
                             if ai_providers.len() == 1 {

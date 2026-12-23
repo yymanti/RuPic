@@ -738,3 +738,43 @@ pub fn win_close_button(ui: &mut egui::Ui) -> egui::Response {
     ui.painter().line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], s);
     resp
 }
+
+fn star_points(center: Pos2, outer_r: f32, inner_r: f32) -> Vec<Pos2> {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        let r = if i % 2 == 0 { outer_r } else { inner_r };
+        pts.push(Pos2::new(center.x + r * angle.cos(), center.y + r * angle.sin()));
+    }
+    pts
+}
+
+/// 缩略图左上角金色星标收藏徽章
+pub fn paint_star_badge(painter: &egui::Painter, top_left: Pos2) {
+    let center = top_left + Vec2::new(13.0, 13.0);
+    painter.circle_filled(center, 9.0, Color32::from_rgba_unmultiplied(12, 14, 20, 185));
+    let pts = star_points(center, 5.8, 2.5);
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        Color32::from_rgb(250, 204, 21),
+        Stroke::NONE,
+    ));
+}
+
+/// 工具栏「仅看收藏」星标筛选按钮
+pub fn star_filter_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, resp, fg) = icon_frame(ui, active);
+    let center = rect.center();
+    let pts = star_points(center, 6.4, 2.8);
+    if active {
+        ui.painter().add(egui::Shape::convex_polygon(
+            pts,
+            Color32::from_rgb(250, 204, 21),
+            Stroke::NONE,
+        ));
+    } else {
+        ui.painter()
+            .add(egui::Shape::closed_line(pts, Stroke::new(1.3_f32, fg)));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

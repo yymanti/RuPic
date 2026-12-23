@@ -588,6 +588,8 @@ pub struct AiVisionManager {
     pub copied_at: Option<std::time::Instant>,
     pub pending_paths: Vec<PathBuf>,
     pub queue: Vec<PathBuf>,
+    pub batch_paths: Vec<PathBuf>,
+    pub batch_done: usize,
     pub status: String,
     pub streaming_text: String,
     pub custom_prompt: String,
@@ -635,6 +637,8 @@ impl Default for AiVisionManager {
             copied_at: None,
             pending_paths: Vec::new(),
             queue: Vec::new(),
+            batch_paths: Vec::new(),
+            batch_done: 0,
             status: crate::i18n::t("待机", "Idle").to_owned(),
             streaming_text: String::new(),
             custom_prompt: String::new(),
@@ -693,6 +697,8 @@ impl AiVisionManager {
         };
         let cancel = self.cancel_flag.clone();
         cancel.store(false, Ordering::Relaxed);
+        self.batch_paths = paths.clone();
+        self.batch_done = 0;
         let mut unload_prev = self.take_prev_local_for(prov, profile.auto_unload_on_switch);
         for p in paths {
             if !self.queue.contains(&p) {
@@ -807,6 +813,9 @@ impl AiVisionManager {
                             .insert((path.clone(), model), final_text);
                     }
                     self.queue.retain(|x| x != &path);
+                    if !is_chat && self.batch_paths.contains(&path) {
+                        self.batch_done = (self.batch_done + 1).min(self.batch_paths.len());
+                    }
                     if self.active_path.as_ref() == Some(&path) {
                         self.active_path = None;
                         self.active_model = None;
@@ -821,6 +830,9 @@ impl AiVisionManager {
                 }
                 AiEvent::Failed { path, err } => {
                     self.queue.retain(|x| x != &path);
+                    if self.batch_paths.contains(&path) {
+                        self.batch_done = (self.batch_done + 1).min(self.batch_paths.len());
+                    }
                     if self.active_path.as_ref() == Some(&path) {
                         self.active_path = None;
                         self.active_model = None;
@@ -843,6 +855,133 @@ impl AiVisionManager {
             .get(&(path.to_path_buf(), model.to_owned()))
             .map(String::as_str)
             .unwrap_or("")
+    }
+
+    /// 检查指定图片在任意模型下的已缓存 OCR 结果是否包含查询词（忽略大小写）
+    pub fn matches_ocr_text(&self, path: &Path, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        self.results_cache
+            .iter()
+            .any(|((p, _), text)| p == path && text.to_lowercase().contains(query_lower))
+    }
+
+    /// 返回包含查询词的 OCR 文本摘要片段（用于悬浮提示匹配理由）
+    pub fn ocr_match_snippet(&self, path: &Path, query_lower: &str) -> Option<String> {
+        if query_lower.is_empty() {
+            return None;
+        }
+        for ((p, _), text) in &self.results_cache {
+            if p != path {
+                continue;
+            }
+            let flat: String = text
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            let lower_chars: Vec<char> = flat.to_lowercase().chars().collect();
+            let q_chars: Vec<char> = query_lower.chars().collect();
+            let orig_chars: Vec<char> = flat.chars().collect();
+            if q_chars.is_empty() || lower_chars.len() != orig_chars.len() {
+                if flat.to_lowercase().contains(query_lower) {
+                    let s: String = orig_chars.iter().take(40).collect();
+                    return Some(s.trim().to_owned());
+                }
+                continue;
+            }
+            if let Some(pos) = lower_chars
+                .windows(q_chars.len())
+                .position(|w| w == q_chars.as_slice())
+            {
+                let start = pos.saturating_sub(12);
+                let end = (pos + q_chars.len() + 28).min(orig_chars.len());
+                let mut snippet = String::new();
+                if start > 0 {
+                    snippet.push_str("...");
+                }
+                for ch in &orig_chars[start..end] {
+                    snippet.push(*ch);
+                }
+                if end < orig_chars.len() {
+                    snippet.push_str("...");
+                }
+                return Some(snippet.trim().to_owned());
+            }
+        }
+        None
+    }
+
+    /// 收集当前可导出的 OCR 结果（批量模式优先导出整批已完成项）
+    pub fn collect_export_items(
+        &self,
+        target_path: Option<&Path>,
+        model: &str,
+    ) -> Vec<(PathBuf, String)> {
+        if self.batch_paths.len() > 1 {
+            self.batch_paths
+                .iter()
+                .filter_map(|p| {
+                    let text = self.results_cache.get(&(p.clone(), model.to_owned()))?;
+                    if text.trim().is_empty() {
+                        None
+                    } else {
+                        Some((p.clone(), text.clone()))
+                    }
+                })
+                .collect()
+        } else if let Some(p) = target_path {
+            let text = self.text_for(p, model);
+            if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![(p.to_path_buf(), text.to_owned())]
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn format_export_md(items: &[(PathBuf, String)], model: &str) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("# RuPic OCR Export ({model})\n\n"));
+        for (p, text) in items {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+            out.push_str(&format!(
+                "## {name}\n\n- Path: `{}`\n\n{text}\n\n---\n\n",
+                p.display()
+            ));
+        }
+        out
+    }
+
+    pub fn format_export_txt(items: &[(PathBuf, String)], model: &str) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("RuPic OCR Export ({model})\n\n"));
+        for (p, text) in items {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+            out.push_str(&format!("=== {name} ===\n{}\n\n{text}\n\n", p.display()));
+        }
+        out
+    }
+
+    pub fn format_export_json(items: &[(PathBuf, String)], model: &str) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"model\": \"{}\",\n", json_escape(model)));
+        out.push_str("  \"items\": [\n");
+        for (i, (p, text)) in items.iter().enumerate() {
+            let comma = if i + 1 < items.len() { "," } else { "" };
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+            out.push_str(&format!(
+                "    {{\"name\": \"{}\", \"path\": \"{}\", \"text\": \"{}\"}}{comma}\n",
+                json_escape(name),
+                json_escape(&p.to_string_lossy()),
+                json_escape(text),
+            ));
+        }
+        out.push_str("  ]\n}\n");
+        out
     }
 }
 
@@ -1667,5 +1806,52 @@ mod tests {
         let blank = AiProfileConfig::parse(&AiProfileConfig::blank_template());
         assert!(blank.providers.is_empty());
         assert!(blank.ocr_presets.is_empty());
+    }
+
+    #[test]
+    fn test_matches_ocr_text() {
+        let mut mgr = AiVisionManager::default();
+        let p1 = PathBuf::from("C:/photos/doc1.png");
+        let p2 = PathBuf::from("C:/photos/doc2.png");
+        mgr.results_cache.insert(
+            (p1.clone(), "qwen".to_owned()),
+            "Hello World 古籍竖排测试".to_owned(),
+        );
+        assert!(mgr.matches_ocr_text(&p1, "hello"));
+        assert!(mgr.matches_ocr_text(&p1, "古籍"));
+        assert!(mgr.matches_ocr_text(&p1, ""));
+        assert!(!mgr.matches_ocr_text(&p1, "missing"));
+        assert!(!mgr.matches_ocr_text(&p2, "hello"));
+    }
+
+    #[test]
+    fn test_ocr_match_snippet() {
+        let mut mgr = AiVisionManager::default();
+        let p = PathBuf::from("C:/photos/note.png");
+        mgr.results_cache.insert(
+            (p.clone(), "qwen".to_owned()),
+            "这是一段测试文字\n用于验证 OCR 关键词高亮摘要".to_owned(),
+        );
+        let snip = mgr.ocr_match_snippet(&p, "ocr").expect("should find snippet");
+        assert!(snip.contains("OCR"));
+        assert!(!snip.contains('\n'));
+        assert!(mgr.ocr_match_snippet(&p, "不存在").is_none());
+    }
+
+    #[test]
+    fn test_export_batch_formats() {
+        let items = vec![
+            (PathBuf::from("C:/a.png"), "第一行\n\"quote\"".to_owned()),
+            (PathBuf::from("C:/b.png"), "Second item".to_owned()),
+        ];
+        let md = AiVisionManager::format_export_md(&items, "qwen-9b");
+        assert!(md.contains("## a.png"));
+        assert!(md.contains("qwen-9b"));
+        let txt = AiVisionManager::format_export_txt(&items, "qwen-9b");
+        assert!(txt.contains("=== b.png ==="));
+        let json = AiVisionManager::format_export_json(&items, "qwen-9b");
+        assert!(json.contains("\"name\": \"a.png\""));
+        assert!(json.contains("\\\"quote\\\""));
+        assert!(json.contains("\\n"));
     }
 }

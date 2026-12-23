@@ -55,8 +55,16 @@ cargo test
 cargo build --release
 
 # 打包便携版 ZIP（若已安装 Inno Setup 6 也会同时生成 EXE 安装包）
-powershell -ExecutionPolicy Bypass -File .\packaging\build-release.ps1 -Version 0.3.0
+powershell -ExecutionPolicy Bypass -File .\packaging\build-release.ps1 -Version 0.4.0
 ```
+
+## 后续规划（Roadmap）
+
+1. [x] **超大图 1:1 局部细节叠加**：已接入后端分块裁剪与看图画布防抖叠加，放大超大图时按需渲染 1:1 原始像素细节。
+2. [x] **批量 AI 识图与结构化导出**：已支持批量队列进度条与一键导出汇总 Markdown / TXT / JSON。
+3. [ ] **图库智能检索与管理**（已支持**基于已缓存 OCR 文本的全文搜索**与**星标收藏/筛选**）：后续推进近似图 / 重复图查重（感知哈希）与自定义标签（Tag）。
+4. [ ] **色彩与专业摄影增强**：多显示器 ICC 色彩配置自动切换、RAW 真实全尺寸解码、EXIF 柱状图与拍摄参数快速筛选。
+5. [ ] **轻量化插件 / 外部工具集成**：自定义外部工具调用（如一键「用 Photoshop / 画图打开」）与命令行工作流集成。
 
 ## 开源协议
 

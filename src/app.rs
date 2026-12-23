@@ -156,10 +156,13 @@ pub struct RuPicApp {
     properties_path: Option<PathBuf>,
     selected_timeline_path: Option<PathBuf>,
     selected_paths: HashSet<PathBuf>,
+    favorites: HashSet<PathBuf>,
+    favorites_only: bool,
     selection_anchor: Option<PathBuf>,
     search_query: String,
     search_scope: SearchScope,
     focus_search: bool,
+    files_from_search: bool,
     last_normal_size: Option<Vec2>,
     cloud_done_tx: crossbeam_channel::Sender<CloudEvent>,
     cloud_done_rx: crossbeam_channel::Receiver<CloudEvent>,
@@ -177,6 +180,7 @@ pub struct RuPicApp {
     anim_frame_idx: usize,
     anim_last_step: std::time::Instant,
     anim_texture: Option<egui::TextureHandle>,
+    detail_tile: Option<(ImageKey, egui::TextureHandle, egui::Rect)>,
 }
 
 impl RuPicApp {
@@ -225,6 +229,7 @@ impl RuPicApp {
             cache: ImageCache::new(MAX_FULL_CACHE_BYTES, MAX_THUMB_CACHE_ITEMS),
             full_textures: HashMap::new(),
             thumb_textures: HashMap::new(),
+            detail_tile: None,
             viewer: ViewerState::default(),
             borderless: false,
             fullscreen: false,
@@ -269,10 +274,15 @@ impl RuPicApp {
             properties_path: None,
             selected_timeline_path: None,
             selected_paths: HashSet::new(),
+            favorites: LibraryDb::open()
+                .map(|db| db.load_favorites())
+                .unwrap_or_default(),
+            favorites_only: false,
             selection_anchor: None,
             search_query: String::new(),
             search_scope: SearchScope::CurrentFolder,
             focus_search: false,
+            files_from_search: false,
             last_normal_size: None,
             cloud_done_tx: {
                 let (tx, _rx) = crossbeam_channel::unbounded();
@@ -420,25 +430,128 @@ impl RuPicApp {
         }
     }
 
+    fn toggle_favorite(&mut self, path: &Path) {
+        let now_fav = if self.favorites.contains(path) {
+            self.favorites.remove(path);
+            false
+        } else {
+            self.favorites.insert(path.to_path_buf());
+            true
+        };
+        if let Ok(db) = LibraryDb::open() {
+            db.set_favorite(path, now_fav);
+        }
+    }
+
+    fn matches_search(&self, path: &Path, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_lowercase().contains(query_lower))
+        {
+            return true;
+        }
+        self.ai_manager.matches_ocr_text(path, query_lower)
+    }
+
+    fn search_match_reason(&self, path: &Path, query_lower: &str) -> Option<String> {
+        if query_lower.is_empty() {
+            return None;
+        }
+        let name_hit = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_lowercase().contains(query_lower));
+        let ocr_snip = self.ai_manager.ocr_match_snippet(path, query_lower);
+        match (name_hit, ocr_snip) {
+            (true, Some(snip)) => Some(format!(
+                "{}: \"{snip}\"",
+                crate::i18n::t("匹配文件名与 OCR", "Matched filename & OCR")
+            )),
+            (true, None) => Some(crate::i18n::t("匹配文件名", "Matched filename").to_owned()),
+            (false, Some(snip)) => Some(format!(
+                "{}: \"{snip}\"",
+                crate::i18n::t("匹配 OCR", "Matched OCR")
+            )),
+            (false, None) => None,
+        }
+    }
+
+    fn update_detail_tile(&mut self, ctx: &egui::Context, key: &ImageKey) {
+        if self.edit_session.is_some() {
+            self.detail_tile = None;
+            return;
+        }
+        let Some(vis) = self.viewer.visible_norm_rect else {
+            self.detail_tile = None;
+            return;
+        };
+        let Some(img) = self.cache.get_full(&key.path, key.page) else {
+            self.detail_tile = None;
+            return;
+        };
+        if img.orig_rgba.is_none() {
+            self.detail_tile = None;
+            return;
+        }
+        if let Some(t) = self.viewer.last_transform_at {
+            if t.elapsed().as_millis() < 90 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(95));
+                return;
+            }
+        }
+        if let Some((ref dk, _, dr)) = self.detail_tile {
+            let eps = 0.002;
+            let covers = dk == key
+                && dr.min.x <= vis.min.x + eps
+                && dr.min.y <= vis.min.y + eps
+                && dr.max.x >= vis.max.x - eps
+                && dr.max.y >= vis.max.y - eps;
+            let not_too_coarse =
+                dr.width() <= vis.width() * 2.2 && dr.height() <= vis.height() * 2.2;
+            if covers && not_too_coarse {
+                return;
+            }
+        }
+        let pad_x = (vis.width() * 0.08).max(0.01);
+        let pad_y = (vis.height() * 0.08).max(0.01);
+        let u0 = (vis.min.x - pad_x).clamp(0.0, 1.0);
+        let v0 = (vis.min.y - pad_y).clamp(0.0, 1.0);
+        let u1 = (vis.max.x + pad_x).clamp(0.0, 1.0);
+        let v1 = (vis.max.y + pad_y).clamp(0.0, 1.0);
+        if let Some((cw, ch, rgba, [cu0, cv0, cu1, cv1])) =
+            img.crop_orig_region([u0, v0, u1, v1], 2048)
+        {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [cw as usize, ch as usize],
+                &rgba,
+            );
+            let handle =
+                ctx.load_texture("rupic_detail_tile", color_img, egui::TextureOptions::LINEAR);
+            self.detail_tile = Some((
+                key.clone(),
+                handle,
+                egui::Rect::from_min_max(egui::pos2(cu0, cv0), egui::pos2(cu1, cv1)),
+            ));
+        }
+    }
+
     fn sync_timeline_embedded_viewer(&mut self) {
-        let q = self.search_query.to_ascii_lowercase();
+        let q = self.search_query.to_lowercase();
         let list: Vec<PathBuf> = self
             .timeline_records
             .iter()
-            .filter(|r| {
-                self.time_tree.matches(r.taken_ts)
-                    && (q.is_empty()
-                        || r.path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(&q)))
-            })
+            .filter(|r| self.time_tree.matches(r.taken_ts) && self.matches_search(&r.path, &q))
             .map(|r| r.path.clone())
             .collect();
         self.files = list;
         self.current_index = 0;
         self.current_page = 0;
         self.edit_session = None;
+        self.detail_tile = None;
         self.viewer.reset_view();
         self.scroll_filmstrip_to_active = true;
         if let Some(first) = self.files.first().cloned() {
@@ -514,6 +627,7 @@ impl RuPicApp {
         self.record_recent(&path);
 
         self.embedded_viewer = false;
+        self.files_from_search = false;
         self.edit_session = None;
         self.current_index = 0;
         self.current_page = 0;
@@ -530,6 +644,7 @@ impl RuPicApp {
         scanner::sort_files(&mut self.files, self.sort_by);
         self.current_dir = Some(path);
         self.embedded_viewer = false;
+        self.files_from_search = false;
         self.edit_session = None;
         self.current_index = 0;
         self.current_page = 0;
@@ -891,6 +1006,9 @@ impl RuPicApp {
             if ca.set_wallpaper {
                 let _ = crate::win_shell::set_as_wallpaper(p);
             }
+            if ca.toggle_favorite {
+                self.toggle_favorite(p);
+            }
             if ca.delete_to_recycle_bin {
                 let owned = p.clone();
                 self.delete_image(&owned);
@@ -957,17 +1075,12 @@ impl RuPicApp {
                 self.focus_search = true;
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::A)) {
-                let q = self.search_query.to_ascii_lowercase();
+                let q = self.search_query.to_lowercase();
                 self.selected_paths.clear();
                 if self.library_tab == LibraryTab::Timeline {
                     for rec in &self.timeline_records {
                         if self.time_tree.matches(rec.taken_ts)
-                            && (q.is_empty()
-                                || rec
-                                    .path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q)))
+                            && self.matches_search(&rec.path, &q)
                         {
                             self.selected_paths.insert(rec.path.clone());
                         }
@@ -1081,23 +1194,17 @@ impl RuPicApp {
             }
         } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
             let has_visible = if !self.search_query.is_empty() {
-                let q = self.search_query.to_ascii_lowercase();
+                let q = self.search_query.to_lowercase();
                 if self.library_tab == LibraryTab::Timeline {
                     self.timeline_records.iter().any(|r| {
                         (self.search_scope == SearchScope::WholeLibrary
                             || self.time_tree.matches(r.taken_ts))
-                            && r.path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                            && self.matches_search(&r.path, &q)
                     })
                 } else if self.search_scope == SearchScope::WholeLibrary {
-                    self.timeline_records.iter().any(|r| {
-                        r.path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-                    })
+                    self.timeline_records
+                        .iter()
+                        .any(|r| self.matches_search(&r.path, &q))
                 } else {
                     self.files.iter().any(|p| {
                         p.file_name()
@@ -1276,6 +1383,7 @@ impl RuPicApp {
         egui::TopBottomPanel::top("rupic_header_bar")
             .frame(frame)
             .show_inside(parent_ui, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
                 let bar_rect = ui.max_rect();
                 let drag_rect = egui::Rect::from_min_max(
                     bar_rect.min,
@@ -1541,6 +1649,7 @@ impl RuPicApp {
         egui::TopBottomPanel::bottom("rupic_bottom_bar")
             .frame(frame)
             .show_inside(parent_ui, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
                 let full_rect = ui.available_rect_before_wrap();
                 let bar_height = 22.0_f32;
                 let (rect, _) = ui.allocate_exact_size(
@@ -1568,6 +1677,7 @@ impl RuPicApp {
                     if self.force_home {
                         return;
                     }
+                    let mut left_end_x = rect.left();
                     ui.allocate_new_ui(
                         egui::UiBuilder::new()
                             .max_rect(rect)
@@ -1603,42 +1713,9 @@ impl RuPicApp {
                                     .size(11.0)
                                     .color(theme::text_muted()),
                             );
+                            left_end_x = ui.min_rect().right();
                         },
                     );
-                    // 中央显示当前选中的图片路径/名称
-                    let sel_name = if self.library_tab == LibraryTab::Timeline {
-                        self.selected_timeline_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                    } else {
-                        self.files
-                            .get(self.current_index)
-                            .map(|p| p.display().to_string())
-                    };
-                    if let Some(name) = sel_name {
-                        let center_rect = egui::Rect::from_center_size(
-                            rect.center(),
-                            Vec2::new((rect.width() - 420.0).max(60.0), bar_height),
-                        );
-                        ui.allocate_new_ui(
-                            egui::UiBuilder::new()
-                                .max_rect(center_rect)
-                                .layout(egui::Layout::centered_and_justified(
-                                    egui::Direction::LeftToRight,
-                                )),
-                            |ui| {
-                                ui.set_clip_rect(center_rect);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(name)
-                                            .size(11.0)
-                                            .color(theme::text_muted()),
-                                    )
-                                    .truncate(),
-                                );
-                            },
-                        );
-                    }
                     let count = if self.library_tab == LibraryTab::Timeline {
                         self.timeline_records.len()
                     } else {
@@ -1653,6 +1730,7 @@ impl RuPicApp {
                         format!("共 {count} 张")
                     }
                     };
+                    let mut right_start_x = rect.right();
                     ui.allocate_new_ui(
                         egui::UiBuilder::new()
                             .max_rect(rect)
@@ -1663,8 +1741,49 @@ impl RuPicApp {
                                     .size(11.5)
                                     .color(theme::text_muted()),
                             );
+                            right_start_x = ui.min_rect().left();
                         },
                     );
+                    // 中央显示当前选中的图片路径/名称（严格限制在左右提示区之间，超出省略，悬浮显示全文）
+                    let sel_name = if self.library_tab == LibraryTab::Timeline {
+                        self.selected_timeline_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                    } else {
+                        self.files
+                            .get(self.current_index)
+                            .map(|p| p.display().to_string())
+                    };
+                    if let Some(name) = sel_name {
+                        let safe_left = left_end_x + 16.0;
+                        let safe_right = right_start_x - 16.0;
+                        if safe_right - safe_left >= 60.0 {
+                            let center_rect = egui::Rect::from_min_max(
+                                egui::pos2(safe_left, rect.top()),
+                                egui::pos2(safe_right, rect.bottom()),
+                            );
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new()
+                                    .max_rect(center_rect)
+                                    .layout(egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    )),
+                                |ui| {
+                                    ui.set_clip_rect(center_rect);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&name)
+                                                .size(11.0)
+                                                .color(theme::text_muted()),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    )
+                                    .on_hover_tip(&name);
+                                },
+                            );
+                        }
+                    }
                     return;
                 }
 
@@ -2210,31 +2329,55 @@ impl eframe::App for RuPicApp {
                         let mut exit_edit = false;
                         let mut saved_overwrite_path: Option<PathBuf> = None;
 
-                        let tl_filtered: Vec<PhotoRecord> = if self.search_query.is_empty() {
-                            self.timeline_records.clone()
-                        } else {
-                            let q = self.search_query.to_ascii_lowercase();
-                            self.timeline_records
-                                .iter()
-                                .filter(|r| {
-                                    r.path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-                                })
-                                .cloned()
-                                .collect()
-                        };
+                        let tl_filtered: Vec<PhotoRecord> =
+                            if self.search_query.is_empty() && !self.favorites_only {
+                                self.timeline_records.clone()
+                            } else {
+                                let q = self.search_query.to_lowercase();
+                                self.timeline_records
+                                    .iter()
+                                    .filter(|r| {
+                                        (!self.favorites_only || self.favorites.contains(&r.path))
+                                            && (q.is_empty() || self.matches_search(&r.path, &q))
+                                    })
+                                    .cloned()
+                                    .collect()
+                            };
+                        if let Some((ref k, _)) = active_tex_clone {
+                            self.update_detail_tile(ctx, k);
+                        }
+                        let detail_overlay_opt = active_tex_clone.as_ref().and_then(|(ak, _)| {
+                            self.detail_tile
+                                .as_ref()
+                                .filter(|(dk, _, _)| dk == ak)
+                                .map(|(_, h, r)| (h.clone(), *r))
+                        });
                         let prev_time_selected = self.time_tree.selected;
+                        let tl_search_reasons: HashMap<PathBuf, String> =
+                            if self.search_query.is_empty() {
+                                HashMap::new()
+                            } else {
+                                let q = self.search_query.to_lowercase();
+                                tl_filtered
+                                    .iter()
+                                    .filter_map(|r| {
+                                        self.search_match_reason(&r.path, &q)
+                                            .map(|reason| (r.path.clone(), reason))
+                                    })
+                                    .collect()
+                            };
                         let tl_act = timeline::show_timeline(
                             root_ui,
                             ctx,
                             &tl_filtered,
                             &self.selected_paths,
+                            &self.favorites,
+                            &mut self.favorites_only,
                             &self.downloading_files,
                             &mut self.search_query,
                             &mut self.search_scope,
                             &mut self.focus_search,
+                            &tl_search_reasons,
                             &self.ai_profile.enabled_providers(),
                             &mut self.time_tree,
                             &self.device_scanner,
@@ -2280,6 +2423,8 @@ impl eframe::App for RuPicApp {
                                                     wheel_switch,
                                                     disable_pan,
                                                     &self.ai_profile.enabled_providers(),
+                                                    None,
+                                                    false,
                                                 );
                                                 let (ea, blocked) = editor::show_edit_floating_bars(
                                                     ctx,
@@ -2314,6 +2459,10 @@ impl eframe::App for RuPicApp {
                                                 wheel_switch,
                                                 false,
                                                 &self.ai_profile.enabled_providers(),
+                                                detail_overlay_opt.as_ref().map(|(h, r)| (h, *r)),
+                                                active_path_clone
+                                                    .as_ref()
+                                                    .is_some_and(|p| self.favorites.contains(p)),
                                             );
                                         } else if active_path_clone.is_some() && files_len > 0 {
                                             ui.centered_and_justified(|ui| {
@@ -2414,6 +2563,9 @@ impl eframe::App for RuPicApp {
                             self.show_info = true;
                             self.info_just_opened = true;
                         }
+                        if let Some(path) = tl_act.toggle_favorite {
+                            self.toggle_favorite(&path);
+                        }
                         if tl_act.delete_selected {
                             self.delete_selected_images();
                         }
@@ -2472,37 +2624,65 @@ impl eframe::App for RuPicApp {
                     let mut exit_edit = false;
                     let mut saved_overwrite_path: Option<PathBuf> = None;
 
-                    let br_filtered: Vec<PathBuf> = if self.search_query.is_empty() {
-                        self.files.clone()
-                    } else if self.search_scope == SearchScope::WholeLibrary {
-                        if self.timeline_records.is_empty() {
-                            if let Ok(db) = LibraryDb::open() {
-                                self.timeline_records = db.query_timeline(1_000_000);
-                            }
+                    if self.search_query.is_empty() && self.files_from_search {
+                        if let Some(ref d) = self.current_dir.clone() {
+                            self.files = scanner::scan_directory(d, self.recursive_active);
+                            scanner::sort_files(&mut self.files, self.sort_by);
+                            self.current_index = self.current_index.min(self.files.len().saturating_sub(1));
                         }
-                        let q = self.search_query.to_ascii_lowercase();
-                        self.timeline_records
-                            .iter()
-                            .filter(|r| {
-                                r.path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-                            })
-                            .map(|r| r.path.clone())
-                            .collect()
-                    } else {
-                        let q = self.search_query.to_ascii_lowercase();
-                        self.files
-                            .iter()
-                            .filter(|p| {
-                                p.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-                            })
-                            .cloned()
-                            .collect()
-                    };
+                        self.files_from_search = false;
+                    }
+                    let br_filtered: Vec<PathBuf> =
+                        if self.search_query.is_empty() && !self.favorites_only {
+                            self.files.clone()
+                        } else if self.search_scope == SearchScope::WholeLibrary {
+                            if self.timeline_records.is_empty() {
+                                if let Ok(db) = LibraryDb::open() {
+                                    self.timeline_records = db.query_timeline(1_000_000);
+                                }
+                            }
+                            let q = self.search_query.to_lowercase();
+                            self.timeline_records
+                                .iter()
+                                .filter(|r| {
+                                    (!self.favorites_only || self.favorites.contains(&r.path))
+                                        && (q.is_empty() || self.matches_search(&r.path, &q))
+                                })
+                                .map(|r| r.path.clone())
+                                .collect()
+                        } else {
+                            let q = self.search_query.to_lowercase();
+                            self.files
+                                .iter()
+                                .filter(|p| {
+                                    (!self.favorites_only || self.favorites.contains(*p))
+                                        && (q.is_empty() || self.matches_search(p, &q))
+                                })
+                                .cloned()
+                                .collect()
+                        };
+                    if let Some((ref k, _)) = active_tex_clone {
+                        self.update_detail_tile(ctx, k);
+                    }
+                    let detail_overlay_opt = active_tex_clone.as_ref().and_then(|(ak, _)| {
+                        self.detail_tile
+                            .as_ref()
+                            .filter(|(dk, _, _)| dk == ak)
+                            .map(|(_, h, r)| (h.clone(), *r))
+                    });
+                    let br_search_reasons: HashMap<PathBuf, String> =
+                        if self.search_query.is_empty() {
+                            HashMap::new()
+                        } else {
+                            let q = self.search_query.to_lowercase();
+                            br_filtered
+                                .iter()
+                                .filter_map(|p| {
+                                    self.search_match_reason(p, &q)
+                                        .map(|reason| (p.clone(), reason))
+                                })
+                                .collect()
+                        };
                     let act = browser::show_browser(
                         root_ui,
                         ctx,
@@ -2511,11 +2691,14 @@ impl eframe::App for RuPicApp {
                         &br_filtered,
                         current_index,
                         &self.selected_paths,
+                        &self.favorites,
+                        &mut self.favorites_only,
                         &self.downloading_files,
                         &self.downloading_dirs,
                         &mut self.search_query,
                         &mut self.search_scope,
                         &mut self.focus_search,
+                        &br_search_reasons,
                         &self.ai_profile.enabled_providers(),
                         &mut self.gallery_layout,
                         &mut self.sort_by,
@@ -2559,6 +2742,8 @@ impl eframe::App for RuPicApp {
                                                 wheel_switch,
                                                 disable_pan,
                                                 &self.ai_profile.enabled_providers(),
+                                                None,
+                                                false,
                                             );
                                             let (ea, blocked) = editor::show_edit_floating_bars(
                                                 ctx,
@@ -2593,6 +2778,10 @@ impl eframe::App for RuPicApp {
                                             wheel_switch,
                                             false,
                                             &self.ai_profile.enabled_providers(),
+                                            detail_overlay_opt.as_ref().map(|(h, r)| (h, *r)),
+                                            active_path_clone
+                                                .as_ref()
+                                                .is_some_and(|p| self.favorites.contains(p)),
                                         );
                                     } else if active_path_clone.is_some() && files_len > 0 {
                                         ui.centered_and_justified(|ui| {
@@ -2677,19 +2866,26 @@ impl eframe::App for RuPicApp {
                         self.show_info = true;
                         self.info_just_opened = true;
                     }
+                    if let Some(path) = act.toggle_favorite {
+                        self.toggle_favorite(&path);
+                    }
                     if act.delete_selected {
                         self.delete_selected_images();
                     }
                     if let Some(idx) = act.open_index {
-                        let orig = br_filtered
-                            .get(idx)
-                            .and_then(|p| self.files.iter().position(|x| x == p))
-                            .unwrap_or(idx);
-                        self.go_to(orig);
-                        self.embedded_viewer = true;
-                        self.viewer.reset_view();
-                        self.cache
-                            .prefetch_window(&self.files, self.current_index, 0);
+                        if let Some(target_path) = br_filtered.get(idx).cloned() {
+                            if let Some(orig) = self.files.iter().position(|x| x == &target_path) {
+                                self.go_to(orig);
+                            } else {
+                                self.files = br_filtered.clone();
+                                self.files_from_search = true;
+                                self.go_to(idx);
+                            }
+                            self.embedded_viewer = true;
+                            self.viewer.reset_view();
+                            self.cache
+                                .prefetch_window(&self.files, self.current_index, 0);
+                        }
                     }
                     if let Some(path) = act.open_new_window {
                         spawn_new_viewer_window(&path);
@@ -2793,6 +2989,8 @@ impl eframe::App for RuPicApp {
                                     wheel_switch,
                                     disable_pan,
                                     &self.ai_profile.enabled_providers(),
+                                    None,
+                                    false,
                                 );
                                 let (ea, blocked) = editor::show_edit_floating_bars(
                                     ctx,
@@ -2815,7 +3013,12 @@ impl eframe::App for RuPicApp {
                                 );
                                 self.handle_canvas_action(ctx, ca, active_path.as_ref());
                             }
-                        } else if let Some((_, ref tex)) = active_tex {
+                        } else if let Some((ref ak, ref tex)) = active_tex {
+                            let detail_overlay_opt = self
+                                .detail_tile
+                                .as_ref()
+                                .filter(|(dk, _, _)| dk == ak)
+                                .map(|(_, h, r)| (h.clone(), *r));
                             let ca = viewer::render_image_canvas(
                                 ui,
                                 ctx,
@@ -2828,7 +3031,12 @@ impl eframe::App for RuPicApp {
                                 wheel_switch,
                                 false,
                                 &self.ai_profile.enabled_providers(),
+                                detail_overlay_opt.as_ref().map(|(h, r)| (h, *r)),
+                                active_path
+                                    .as_ref()
+                                    .is_some_and(|p| self.favorites.contains(p)),
                             );
+                            self.update_detail_tile(ctx, ak);
                             self.handle_canvas_action(ctx, ca, active_path.as_ref());
                         } else if let Some(ref path) = active_path {
                             if let Some(err) = self.cache.get_error(path, self.current_page) {
@@ -2857,6 +3065,10 @@ impl eframe::App for RuPicApp {
                                         wheel_switch,
                                         false,
                                         &self.ai_profile.enabled_providers(),
+                                        None,
+                                        active_path
+                                            .as_ref()
+                                            .is_some_and(|p| self.favorites.contains(p)),
                                     );
                                     self.handle_canvas_action(ctx, ca, Some(path));
                                 } else {

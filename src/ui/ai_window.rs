@@ -368,26 +368,96 @@ pub fn show_ai_window(
                                             std::time::Duration::from_millis(200),
                                         );
                                     }
-                                    if theme::pill_button(ui, crate::i18n::tr(crate::i18n::Tr::ExportMd), false).clicked() {
-                                        let default_name = target_path
-                                            .as_ref()
-                                            .and_then(|p| p.file_stem())
-                                            .and_then(|n| n.to_str())
-                                            .map(|s| format!("{s}_ocr.md"))
-                                            .unwrap_or_else(|| "ocr.md".to_owned());
+                                let export_items = ai.collect_export_items(
+                                    target_path.as_deref(),
+                                    &active_model,
+                                );
+                                if !export_items.is_empty() {
+                                    let exp_popup = ui.make_persistent_id("rupic_ai_export_popup");
+                                    let exp_label = format!(
+                                        "{} \u{25BE}",
+                                        crate::i18n::t("导出", "Export")
+                                    );
+                                    let exp_btn = theme::pill_button(ui, &exp_label, false);
+                                    if exp_btn.clicked() {
+                                        ui.memory_mut(|m| m.toggle_popup(exp_popup));
+                                    }
+                                    let mut picked_fmt: Option<(&str, &str, String)> = None;
+                                    egui::popup_below_widget(
+                                        ui,
+                                        exp_popup,
+                                        &exp_btn,
+                                        egui::PopupCloseBehavior::CloseOnClick,
+                                        |ui| {
+                                            ui.set_min_width(130.0);
+                                            if ui.button("Markdown (.md)").clicked() {
+                                                picked_fmt = Some((
+                                                    "md",
+                                                    "Markdown",
+                                                    crate::ai_vision::AiVisionManager::format_export_md(
+                                                        &export_items,
+                                                        &active_model,
+                                                    ),
+                                                ));
+                                            }
+                                            if ui.button("Plain Text (.txt)").clicked() {
+                                                picked_fmt = Some((
+                                                    "txt",
+                                                    "Text",
+                                                    crate::ai_vision::AiVisionManager::format_export_txt(
+                                                        &export_items,
+                                                        &active_model,
+                                                    ),
+                                                ));
+                                            }
+                                            if ui.button("JSON (.json)").clicked() {
+                                                picked_fmt = Some((
+                                                    "json",
+                                                    "JSON",
+                                                    crate::ai_vision::AiVisionManager::format_export_json(
+                                                        &export_items,
+                                                        &active_model,
+                                                    ),
+                                                ));
+                                            }
+                                        },
+                                    );
+                                    if let Some((ext, filter_name, content)) = picked_fmt {
+                                        let stem = if export_items.len() > 1 {
+                                            "batch_ocr".to_owned()
+                                        } else {
+                                            target_path
+                                                .as_ref()
+                                                .and_then(|p| p.file_stem())
+                                                .and_then(|n| n.to_str())
+                                                .map(|s| format!("{s}_ocr"))
+                                                .unwrap_or_else(|| "ocr".to_owned())
+                                        };
+                                        let default_name = format!("{stem}.{ext}");
                                         if let Some(save_path) = rfd::FileDialog::new()
                                             .set_file_name(&default_name)
-                                            .add_filter("Markdown", &["md", "txt"])
+                                            .add_filter(filter_name, &[ext])
                                             .save_file()
                                         {
-                                            match std::fs::write(&save_path, &display_text) {
-                                                Ok(()) => ai.status = crate::i18n::t("已导出", "Exported").to_owned(),
+                                            match std::fs::write(&save_path, content) {
+                                                Ok(()) => {
+                                                    ai.status =
+                                                        crate::i18n::t("已导出", "Exported")
+                                                            .to_owned()
+                                                }
                                                 Err(e) => {
-                                                    ai.status = format!("{}{e}", crate::i18n::t("导出失败：", "Export failed: "))
+                                                    ai.status = format!(
+                                                        "{}{e}",
+                                                        crate::i18n::t(
+                                                            "导出失败：",
+                                                            "Export failed: "
+                                                        )
+                                                    )
                                                 }
                                             }
                                         }
                                     }
+                                }
                                 }
                             });
                         }
@@ -445,6 +515,21 @@ pub fn show_ai_window(
 
                         match ai.call_mode {
                             AiCallMode::Ocr => {
+                                if ai.batch_paths.len() > 1 {
+                                    let total = ai.batch_paths.len();
+                                    let done = ai.batch_done.min(total);
+                                    let frac = done as f32 / total as f32;
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .text(format!(
+                                                "{}: {done} / {total}",
+                                                crate::i18n::t("批量识图进度", "Batch OCR")
+                                            ))
+                                            .fill(theme::accent())
+                                            .desired_height(16.0),
+                                    );
+                                    ui.add_space(6.0);
+                                }
                                 // OCR 方案预设选择
                                 if !profile.ocr_presets.is_empty() {
                                     if ai.selected_ocr_idx >= profile.ocr_presets.len() {

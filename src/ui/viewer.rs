@@ -16,6 +16,8 @@ pub struct ViewerState {
     pub flip_v: bool,
     pub last_image_rect: Rect,
     pub last_wheel_switch: Option<std::time::Instant>,
+    pub visible_norm_rect: Option<Rect>,
+    pub last_transform_at: Option<std::time::Instant>,
 }
 
 impl Default for ViewerState {
@@ -31,6 +33,8 @@ impl Default for ViewerState {
             flip_v: false,
             last_image_rect: Rect::NOTHING,
             last_wheel_switch: None,
+            visible_norm_rect: None,
+            last_transform_at: None,
         }
     }
 }
@@ -42,6 +46,8 @@ impl ViewerState {
         self.target_zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.target_pan = Vec2::ZERO;
+        self.visible_norm_rect = None;
+        self.last_transform_at = None;
     }
 
     pub fn set_actual_size(&mut self) {
@@ -50,6 +56,8 @@ impl ViewerState {
         self.target_zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.target_pan = Vec2::ZERO;
+        self.visible_norm_rect = None;
+        self.last_transform_at = None;
     }
 
     pub fn rotate_cw(&mut self) {
@@ -88,6 +96,7 @@ pub struct CanvasAction {
     pub download_cloud: bool,
     pub ai_vision: Option<usize>,
     pub show_properties: bool,
+    pub toggle_favorite: bool,
     pub delete_to_recycle_bin: bool,
 }
 
@@ -104,6 +113,8 @@ pub fn render_image_canvas(
     wheel_switch_image: bool,
     disable_pan: bool,
     ai_providers: &[(usize, String)],
+    detail_overlay: Option<(&egui::TextureHandle, Rect)>,
+    is_favorite: bool,
 ) -> CanvasAction {
     let mut action = CanvasAction::default();
     let available = ui.available_rect_before_wrap();
@@ -158,6 +169,7 @@ pub fn render_image_canvas(
                     let rel = pointer - (available.center() + state.target_pan);
                     state.target_pan -= rel * (new_target / old_target - 1.0);
                 }
+                state.last_transform_at = Some(std::time::Instant::now());
                 ctx.request_repaint();
             }
         }
@@ -172,6 +184,7 @@ pub fn render_image_canvas(
         if dz.abs() > 0.0008 || dp.length() > 0.2 {
             state.zoom += dz * alpha;
             state.pan += dp * alpha;
+            state.last_transform_at = Some(std::time::Instant::now());
             ctx.request_repaint();
         } else {
             state.zoom = state.target_zoom;
@@ -188,6 +201,7 @@ pub fn render_image_canvas(
             let delta = resp.drag_delta();
             state.pan += delta;
             state.target_pan += delta;
+            state.last_transform_at = Some(std::time::Instant::now());
         }
     }
 
@@ -201,6 +215,28 @@ pub fn render_image_canvas(
         half
     };
     state.last_image_rect = Rect::from_center_size(center, draw_half * 2.0);
+    if state.rotate_steps == 0
+        && !state.flip_h
+        && !state.flip_v
+        && !state.fit_mode
+        && active_zoom > 1.05
+        && state.last_image_rect.width() > 1.0
+        && state.last_image_rect.height() > 1.0
+    {
+        let img_r = state.last_image_rect;
+        let vis = img_r.intersect(available);
+        if vis.width() > 2.0 && vis.height() > 2.0 {
+            let u0 = ((vis.left() - img_r.left()) / img_r.width()).clamp(0.0, 1.0);
+            let v0 = ((vis.top() - img_r.top()) / img_r.height()).clamp(0.0, 1.0);
+            let u1 = ((vis.right() - img_r.left()) / img_r.width()).clamp(0.0, 1.0);
+            let v1 = ((vis.bottom() - img_r.top()) / img_r.height()).clamp(0.0, 1.0);
+            state.visible_norm_rect = Some(Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)));
+        } else {
+            state.visible_norm_rect = None;
+        }
+    } else {
+        state.visible_norm_rect = None;
+    }
 
     let rot = |dx: f32, dy: f32| -> Pos2 {
         Pos2::new(
@@ -260,6 +296,31 @@ pub fn render_image_canvas(
     ui.painter()
         .with_clip_rect(Rect::from_min_max(available.min, available.max))
         .add(egui::Shape::mesh(mesh));
+
+    if let Some((dtex, dnorm)) = detail_overlay {
+        if state.rotate_steps == 0 && !state.flip_h && !state.flip_v {
+            let img_r = state.last_image_rect;
+            let sub_rect = Rect::from_min_max(
+                Pos2::new(
+                    img_r.left() + dnorm.min.x * img_r.width(),
+                    img_r.top() + dnorm.min.y * img_r.height(),
+                ),
+                Pos2::new(
+                    img_r.left() + dnorm.max.x * img_r.width(),
+                    img_r.top() + dnorm.max.y * img_r.height(),
+                ),
+            );
+            let mut dmesh = egui::Mesh::with_texture(dtex.id());
+            dmesh.add_rect_with_uv(
+                sub_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.painter()
+                .with_clip_rect(Rect::from_min_max(available.min, available.max))
+                .add(egui::Shape::mesh(dmesh));
+        }
+    }
 
     // 右下角缩放胶囊
     let mode_text = if state.fit_mode {
@@ -380,6 +441,15 @@ pub fn render_image_canvas(
             }
             if ui.button(crate::i18n::tr(crate::i18n::Tr::SetWallpaper)).clicked() {
                 action.set_wallpaper = true;
+                ui.close_menu();
+            }
+            let fav_label = if is_favorite {
+                crate::i18n::t("取消收藏", "Remove from Favorites")
+            } else {
+                crate::i18n::t("加入收藏", "Add to Favorites")
+            };
+            if ui.button(fav_label).clicked() {
+                action.toggle_favorite = true;
                 ui.close_menu();
             }
             ui.separator();

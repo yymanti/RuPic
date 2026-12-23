@@ -77,6 +77,10 @@ impl LibraryDb {
                      updated_ts INTEGER NOT NULL,
                      PRIMARY KEY (path, model)
                  );
+                 CREATE TABLE IF NOT EXISTS favorites (
+                     path TEXT PRIMARY KEY,
+                     created_ts INTEGER NOT NULL
+                 );
                  INSERT OR IGNORE INTO ocr_results_v2(path, model, preset, content, updated_ts)
                      SELECT path, model, preset, content, updated_ts FROM ocr_results;",
             )
@@ -236,6 +240,37 @@ impl LibraryDb {
         map
     }
 
+    pub fn set_favorite(&self, path: &Path, fav: bool) {
+        let p = path.to_string_lossy();
+        if fav {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO favorites(path, created_ts) VALUES (?1, ?2)",
+                params![p.as_ref(), ts],
+            );
+        } else {
+            let _ = self
+                .conn
+                .execute("DELETE FROM favorites WHERE path = ?1", params![p.as_ref()]);
+        }
+    }
+
+    pub fn load_favorites(&self) -> std::collections::HashSet<PathBuf> {
+        let mut set = std::collections::HashSet::new();
+        let Ok(mut stmt) = self.conn.prepare("SELECT path FROM favorites") else {
+            return set;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for p in rows.filter_map(Result::ok) {
+                set.insert(PathBuf::from(p));
+            }
+        }
+        set
+    }
+
     #[cfg(test)]
     fn _test_marker(&self) {}
 }
@@ -276,5 +311,16 @@ mod tests {
 
         db.remove_path(Path::new(r"D:\b.png"));
         assert_eq!(db.count(), 1);
+    }
+
+    #[test]
+    fn test_library_db_favorites() {
+        let db = LibraryDb::open_in_memory().expect("open mem db");
+        let p = Path::new(r"D:\fav.png");
+        assert!(db.load_favorites().is_empty());
+        db.set_favorite(p, true);
+        assert!(db.load_favorites().contains(p));
+        db.set_favorite(p, false);
+        assert!(!db.load_favorites().contains(p));
     }
 }
