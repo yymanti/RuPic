@@ -1,13 +1,13 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Arc;
 
 use exif::{In, Tag};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageReader, RgbaImage};
-use tiff::decoder::{Decoder as TiffDecoder, DecodingResult, Limits as TiffLimits};
+use tiff::decoder::{Decoder as TiffDecoder, Limits as TiffLimits};
 use tiff::tags::Tag as TiffTag;
-use tiff::ColorType as TiffColorType;
 
 #[derive(Debug, Clone, Default)]
 pub struct ExifSummary {
@@ -59,6 +59,8 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
     /// 超大图降采样前的原始 RGBA8 像素（仅在总像素 ≤ MAX_ORIG_RETAIN_PIXELS 时保留，供局部 1:1 放大查看）
     pub orig_rgba: Option<Vec<u8>>,
+    /// 超大 TIFF 按需局部解码源（避免常驻原图像素）
+    pub tile_source: Option<Arc<crate::formats::tiff_stream::TileSource>>,
     /// 动图（GIF/WebP）多帧序列：(RGBA8 像素, 帧延迟 ms)；静态图为空
     pub frames: Vec<(Vec<u8>, u32)>,
     pub page_count: usize,
@@ -71,6 +73,24 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    pub fn has_detail_source(&self) -> bool {
+        self.orig_rgba.is_some() || self.tile_source.is_some()
+    }
+
+    pub fn decode_detail_region(
+        &self,
+        norm_rect: [f32; 4],
+        max_out_edge: u32,
+    ) -> Option<(u32, u32, Vec<u8>, [f32; 4])> {
+        if self.orig_rgba.is_some() {
+            self.crop_orig_region(norm_rect, max_out_edge)
+        } else {
+            self.tile_source
+                .as_ref()?
+                .decode_region(norm_rect, max_out_edge)
+        }
+    }
+
     /// 从原始像素缓冲区按归一化区域 [u0, v0, u1, v1] 裁切 1:1 局部细节，输出尺寸不超过 max_out_edge
     pub fn crop_orig_region(
         &self,
@@ -163,19 +183,34 @@ pub fn downscale_rgba_fast(width: u32, height: u32, rgba: &[u8], max_edge: u32) 
     let (sw, sh, buf) = if step > 1 {
         let nw = (width as usize).div_ceil(step) as u32;
         let nh = (height as usize).div_ceil(step) as u32;
-        let mut sub = Vec::with_capacity(
-            (nw as usize)
-                .saturating_mul(nh as usize)
-                .saturating_mul(4),
-        );
+        let out_row_bytes = (nw as usize).saturating_mul(4);
+        let mut sub = vec![0u8; out_row_bytes.saturating_mul(nh as usize)];
         let row_stride = width as usize * 4;
-        for y in 0..nh as usize {
-            let sy = (y * step).min(height as usize - 1);
-            let row_off = sy * row_stride;
-            for x in 0..nw as usize {
-                let sx = (x * step).min(width as usize - 1);
-                let off = row_off + sx * 4;
-                sub.extend_from_slice(&rgba[off..off + 4]);
+        if (width as u64).saturating_mul(height as u64) >= 2_000_000 {
+            use rayon::prelude::*;
+            sub.par_chunks_mut(out_row_bytes)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let sy = (y * step).min(height as usize - 1);
+                    let row_off = sy * row_stride;
+                    for x in 0..nw as usize {
+                        let sx = (x * step).min(width as usize - 1);
+                        let off = row_off + sx * 4;
+                        let dst = x * 4;
+                        dst_row[dst..dst + 4].copy_from_slice(&rgba[off..off + 4]);
+                    }
+                });
+        } else {
+            for y in 0..nh as usize {
+                let sy = (y * step).min(height as usize - 1);
+                let row_off = sy * row_stride;
+                let dst_row = &mut sub[y * out_row_bytes..(y + 1) * out_row_bytes];
+                for x in 0..nw as usize {
+                    let sx = (x * step).min(width as usize - 1);
+                    let off = row_off + sx * 4;
+                    let dst = x * 4;
+                    dst_row[dst..dst + 4].copy_from_slice(&rgba[off..off + 4]);
+                }
             }
         }
         (nw, nh, sub)
@@ -195,7 +230,56 @@ pub fn downscale_rgba_fast(width: u32, height: u32, rgba: &[u8], max_edge: u32) 
     (rw, rh, resized.into_raw())
 }
 
+fn read_tiff_exif(path: &Path) -> ExifSummary {
+    let mut summary = ExifSummary {
+        orientation: 1,
+        ..Default::default()
+    };
+    let Ok(file) = File::open(path) else {
+        return summary;
+    };
+    let Ok(dec) = TiffDecoder::new(BufReader::with_capacity(64 * 1024, file)) else {
+        return summary;
+    };
+    let mut dec = dec.with_limits(TiffLimits::unlimited());
+    if let Ok(Some(v)) = dec.find_tag_unsigned::<u16>(TiffTag::Orientation) {
+        summary.orientation = v as u32;
+    }
+    if let Ok(v) = dec.get_tag_ascii_string(TiffTag::DateTime) {
+        let s = v.trim();
+        if !s.is_empty() {
+            summary.date_taken = Some(s.to_owned());
+        }
+    }
+    let make = dec
+        .get_tag_ascii_string(TiffTag::Make)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let model = dec
+        .get_tag_ascii_string(TiffTag::Model)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    summary.camera = match (make, model) {
+        (Some(mk), Some(md)) => {
+            if md.to_lowercase().starts_with(&mk.to_lowercase()) {
+                Some(md)
+            } else {
+                Some(format!("{mk} {md}"))
+            }
+        }
+        (None, Some(md)) => Some(md),
+        (Some(mk), None) => Some(mk),
+        _ => None,
+    };
+    summary
+}
+
 fn read_exif(path: &Path) -> ExifSummary {
+    if is_tiff_ext(path) {
+        return read_tiff_exif(path);
+    }
     let mut summary = ExifSummary {
         orientation: 1,
         ..Default::default()
@@ -294,455 +378,6 @@ fn is_wic_ext(ext: &str) -> bool {
     )
 }
 
-/// 将 CIE L*a*b*（0..=1）近似转换为 sRGB
-fn lab_to_rgb(l_norm: f32, a_norm: f32, b_norm: f32) -> (u8, u8, u8) {
-    let l = l_norm * 100.0;
-    let a = a_norm * 255.0 - 128.0;
-    let b = b_norm * 255.0 - 128.0;
-
-    let fy = (l + 16.0) / 116.0;
-    let fx = a / 500.0 + fy;
-    let fz = fy - b / 200.0;
-
-    let f_inv = |t: f32| -> f32 {
-        let t3 = t * t * t;
-        if t3 > 0.008_856 {
-            t3
-        } else {
-            (t - 16.0 / 116.0) / 7.787
-        }
-    };
-
-    // D65 reference white
-    let x = 0.950_47 * f_inv(fx);
-    let y = 1.000_00 * f_inv(fy);
-    let z = 1.088_83 * f_inv(fz);
-
-    let r_lin = 3.2406 * x - 1.5372 * y - 0.4986 * z;
-    let g_lin = -0.9689 * x + 1.8758 * y + 0.0415 * z;
-    let b_lin = 0.0557 * x - 0.2040 * y + 1.0570 * z;
-
-    let gamma = |c: f32| -> u8 {
-        let c = c.clamp(0.0, 1.0);
-        let s = if c <= 0.003_130_8 {
-            12.92 * c
-        } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
-        };
-        (s * 255.0).round().clamp(0.0, 255.0) as u8
-    };
-
-    (gamma(r_lin), gamma(g_lin), gamma(b_lin))
-}
-
-/// 将任意归一化样本 [0.0..=1.0] 按 TiffColorType 转为 RGBA8
-fn normalized_samples_to_rgba8(
-    samples: &[f32],
-    color_type: TiffColorType,
-    width: u32,
-    height: u32,
-    palette: Option<&[u16]>,
-) -> Option<RgbaImage> {
-    let pixel_count = (width as usize).checked_mul(height as usize)?;
-    let mut out = vec![255u8; pixel_count.checked_mul(4)?];
-    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-
-    match color_type {
-        TiffColorType::Gray(_) => {
-            if samples.len() < pixel_count {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let g = to_u8(samples[i]);
-                let o = i * 4;
-                out[o] = g;
-                out[o + 1] = g;
-                out[o + 2] = g;
-                out[o + 3] = 255;
-            }
-        }
-        TiffColorType::GrayA(_) => {
-            if samples.len() < pixel_count * 2 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let g = to_u8(samples[i * 2]);
-                let a = to_u8(samples[i * 2 + 1]);
-                let o = i * 4;
-                out[o] = g;
-                out[o + 1] = g;
-                out[o + 2] = g;
-                out[o + 3] = a;
-            }
-        }
-        TiffColorType::RGB(_) => {
-            if samples.len() < pixel_count * 3 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let o = i * 4;
-                out[o] = to_u8(samples[i * 3]);
-                out[o + 1] = to_u8(samples[i * 3 + 1]);
-                out[o + 2] = to_u8(samples[i * 3 + 2]);
-                out[o + 3] = 255;
-            }
-        }
-        TiffColorType::RGBA(_) => {
-            if samples.len() < pixel_count * 4 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let o = i * 4;
-                out[o] = to_u8(samples[i * 4]);
-                out[o + 1] = to_u8(samples[i * 4 + 1]);
-                out[o + 2] = to_u8(samples[i * 4 + 2]);
-                out[o + 3] = to_u8(samples[i * 4 + 3]);
-            }
-        }
-        TiffColorType::CMYK(_) => {
-            if samples.len() < pixel_count * 4 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let c = samples[i * 4].clamp(0.0, 1.0);
-                let m = samples[i * 4 + 1].clamp(0.0, 1.0);
-                let y = samples[i * 4 + 2].clamp(0.0, 1.0);
-                let k = samples[i * 4 + 3].clamp(0.0, 1.0);
-                let o = i * 4;
-                out[o] = ((1.0 - c) * (1.0 - k) * 255.0).clamp(0.0, 255.0) as u8;
-                out[o + 1] = ((1.0 - m) * (1.0 - k) * 255.0).clamp(0.0, 255.0) as u8;
-                out[o + 2] = ((1.0 - y) * (1.0 - k) * 255.0).clamp(0.0, 255.0) as u8;
-                out[o + 3] = 255;
-            }
-        }
-        TiffColorType::CMYKA(_) => {
-            if samples.len() < pixel_count * 5 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let c = samples[i * 5].clamp(0.0, 1.0);
-                let m = samples[i * 5 + 1].clamp(0.0, 1.0);
-                let y = samples[i * 5 + 2].clamp(0.0, 1.0);
-                let k = samples[i * 5 + 3].clamp(0.0, 1.0);
-                let a = to_u8(samples[i * 5 + 4]);
-                let o = i * 4;
-                out[o] = ((1.0 - c) * (1.0 - k) * 255.0).clamp(0.0, 255.0) as u8;
-                out[o + 1] = ((1.0 - m) * (1.0 - k) * 255.0).clamp(0.0, 255.0) as u8;
-                out[o + 2] = ((1.0 - y) * (1.0 - k) * 255.0).clamp(0.0, 255.0) as u8;
-                out[o + 3] = a;
-            }
-        }
-        TiffColorType::YCbCr(_) => {
-            if samples.len() < pixel_count * 3 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let y = samples[i * 3].clamp(0.0, 1.0) * 255.0;
-                let cb = samples[i * 3 + 1].clamp(0.0, 1.0) * 255.0 - 128.0;
-                let cr = samples[i * 3 + 2].clamp(0.0, 1.0) * 255.0 - 128.0;
-                let o = i * 4;
-                out[o] = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
-                out[o + 1] = (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
-                out[o + 2] = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
-                out[o + 3] = 255;
-            }
-        }
-        TiffColorType::Lab(_) => {
-            if samples.len() < pixel_count * 3 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let (r, g, b) = lab_to_rgb(samples[i * 3], samples[i * 3 + 1], samples[i * 3 + 2]);
-                let o = i * 4;
-                out[o] = r;
-                out[o + 1] = g;
-                out[o + 2] = b;
-                out[o + 3] = 255;
-            }
-        }
-        TiffColorType::Palette(_) => {
-            let cmap = palette?;
-            let entries = cmap.len() / 3;
-            if entries == 0 || samples.len() < pixel_count {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let idx = (samples[i].round().max(0.0) as usize).min(entries - 1);
-                let o = i * 4;
-                out[o] = (cmap[idx] >> 8) as u8;
-                out[o + 1] = (cmap[entries + idx] >> 8) as u8;
-                out[o + 2] = (cmap[entries * 2 + idx] >> 8) as u8;
-                out[o + 3] = 255;
-            }
-        }
-        TiffColorType::Multiband { num_samples, .. } => {
-            let n = num_samples as usize;
-            if n == 0 || samples.len() < pixel_count * n {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let base = i * n;
-                let o = i * 4;
-                if n >= 4 {
-                    out[o] = to_u8(samples[base]);
-                    out[o + 1] = to_u8(samples[base + 1]);
-                    out[o + 2] = to_u8(samples[base + 2]);
-                    out[o + 3] = to_u8(samples[base + 3]);
-                } else if n == 3 {
-                    out[o] = to_u8(samples[base]);
-                    out[o + 1] = to_u8(samples[base + 1]);
-                    out[o + 2] = to_u8(samples[base + 2]);
-                    out[o + 3] = 255;
-                } else if n == 2 {
-                    let g = to_u8(samples[base]);
-                    out[o] = g;
-                    out[o + 1] = g;
-                    out[o + 2] = g;
-                    out[o + 3] = to_u8(samples[base + 1]);
-                } else {
-                    let g = to_u8(samples[base]);
-                    out[o] = g;
-                    out[o + 1] = g;
-                    out[o + 2] = g;
-                    out[o + 3] = 255;
-                }
-            }
-        }
-        _ => return None,
-    }
-
-    RgbaImage::from_raw(width, height, out)
-}
-
-fn decoding_result_to_normalized(result: DecodingResult, color_type: TiffColorType) -> Vec<f32> {
-    let bit_depth = color_type.bit_depth();
-    let is_palette = matches!(color_type, TiffColorType::Palette(_));
-
-    match result {
-        DecodingResult::U8(v) => {
-            if is_palette {
-                return v.into_iter().map(|x| x as f32).collect();
-            }
-            let max_val = if bit_depth > 0 && bit_depth < 8 {
-                ((1u32 << bit_depth) - 1) as f32
-            } else {
-                255.0
-            };
-            let max_sample = v.iter().copied().max().unwrap_or(0) as f32;
-            let denom = if bit_depth > 0 && bit_depth < 8 && max_sample > max_val {
-                255.0
-            } else {
-                max_val.max(1.0)
-            };
-            v.into_iter().map(|x| x as f32 / denom).collect()
-        }
-        DecodingResult::U16(v) => {
-            if is_palette {
-                return v.into_iter().map(|x| x as f32).collect();
-            }
-            let denom = if bit_depth > 0 && bit_depth < 16 {
-                ((1u32 << bit_depth) - 1) as f32
-            } else {
-                let max_sample = v.iter().copied().max().unwrap_or(0);
-                // 常见 10/12-bit 显微/科学/医疗 TIFF 常存储在 16-bit 容器中，避免画面发黑
-                if max_sample > 0 && max_sample <= 4095 {
-                    max_sample as f32
-                } else {
-                    65535.0
-                }
-            };
-            v.into_iter().map(|x| x as f32 / denom.max(1.0)).collect()
-        }
-        DecodingResult::U32(v) => {
-            let (min, max) = v
-                .iter()
-                .fold((u32::MAX, 0u32), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            let span = (max.saturating_sub(min)) as f64;
-            if span <= 0.0 {
-                vec![if max > 0 { 0.5 } else { 0.0 }; v.len()]
-            } else {
-                v.into_iter()
-                    .map(|x| ((x - min) as f64 / span) as f32)
-                    .collect()
-            }
-        }
-        DecodingResult::U64(v) => {
-            let (min, max) = v
-                .iter()
-                .fold((u64::MAX, 0u64), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            let span = (max.saturating_sub(min)) as f64;
-            if span <= 0.0 {
-                vec![if max > 0 { 0.5 } else { 0.0 }; v.len()]
-            } else {
-                v.into_iter()
-                    .map(|x| ((x - min) as f64 / span) as f32)
-                    .collect()
-            }
-        }
-        DecodingResult::I8(v) => {
-            let (min, max) = v
-                .iter()
-                .fold((i8::MAX, i8::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            let span = (max as f32) - (min as f32);
-            if span <= 0.0 {
-                vec![0.5; v.len()]
-            } else {
-                v.into_iter().map(|x| (x as f32 - min as f32) / span).collect()
-            }
-        }
-        DecodingResult::I16(v) => {
-            let (min, max) = v
-                .iter()
-                .fold((i16::MAX, i16::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            let span = (max as f32) - (min as f32);
-            if span <= 0.0 {
-                vec![0.5; v.len()]
-            } else {
-                v.into_iter().map(|x| (x as f32 - min as f32) / span).collect()
-            }
-        }
-        DecodingResult::I32(v) => {
-            let (min, max) = v
-                .iter()
-                .fold((i32::MAX, i32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            let span = (max as f64) - (min as f64);
-            if span <= 0.0 {
-                vec![0.5; v.len()]
-            } else {
-                v.into_iter()
-                    .map(|x| ((x as f64 - min as f64) / span) as f32)
-                    .collect()
-            }
-        }
-        DecodingResult::I64(v) => {
-            let (min, max) = v
-                .iter()
-                .fold((i64::MAX, i64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            let span = (max as f64) - (min as f64);
-            if span <= 0.0 {
-                vec![0.5; v.len()]
-            } else {
-                v.into_iter()
-                    .map(|x| ((x as f64 - min as f64) / span) as f32)
-                    .collect()
-            }
-        }
-        DecodingResult::F16(v) => {
-            let floats: Vec<f32> = v.into_iter().map(|x| x.to_f32()).collect();
-            normalize_f32_samples(floats)
-        }
-        DecodingResult::F32(v) => normalize_f32_samples(v),
-        DecodingResult::F64(v) => {
-            let floats: Vec<f32> = v.into_iter().map(|x| x as f32).collect();
-            normalize_f32_samples(floats)
-        }
-    }
-}
-
-fn normalize_f32_samples(v: Vec<f32>) -> Vec<f32> {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    for &x in &v {
-        if x.is_finite() {
-            if x < min {
-                min = x;
-            }
-            if x > max {
-                max = x;
-            }
-        }
-    }
-    if !min.is_finite() || !max.is_finite() {
-        return vec![0.0; v.len()];
-    }
-    if min >= 0.0 && max <= 1.0 {
-        return v
-            .into_iter()
-            .map(|x| if x.is_finite() { x } else { 0.0 })
-            .collect();
-    }
-    let span = max - min;
-    if span <= 1e-12 {
-        return vec![0.5; v.len()];
-    }
-    v.into_iter()
-        .map(|x| {
-            if x.is_finite() {
-                (x - min) / span
-            } else {
-                0.0
-            }
-        })
-        .collect()
-}
-
-fn try_decode_tiff_inner(
-    path: &Path,
-    requested_page: usize,
-) -> Result<(DynamicImage, usize, usize, Option<Vec<u8>>), String> {
-    let file = File::open(path).map_err(|e| format!("无法打开 TIFF 文件: {e}"))?;
-    let mut decoder = TiffDecoder::new(BufReader::new(file))
-        .map_err(|e| format!("TIFF 解析失败: {e}"))?
-        .with_limits(TiffLimits::unlimited());
-
-    // 统计总页数
-    let mut page_count = 1usize;
-    while decoder.more_images() {
-        if decoder.next_image().is_err() {
-            break;
-        }
-        page_count += 1;
-    }
-
-    let target_page = requested_page.min(page_count.saturating_sub(1));
-    decoder
-        .seek_to_image(target_page)
-        .map_err(|e| format!("无法跳转到 TIFF 第 {} 页: {e}", target_page + 1))?;
-
-    let (w, h) = decoder
-        .dimensions()
-        .map_err(|e| format!("读取 TIFF 尺寸失败: {e}"))?;
-    let color_type = decoder
-        .colortype()
-        .map_err(|e| format!("读取 TIFF 色彩格式失败: {e}"))?;
-
-    let palette = if matches!(color_type, TiffColorType::Palette(_)) {
-        decoder.get_tag_u16_vec(TiffTag::ColorMap).ok()
-    } else {
-        None
-    };
-
-    let icc_bytes = decoder.get_tag_u8_vec(TiffTag::Unknown(34675)).ok();
-
-    let result = decoder
-        .read_image()
-        .map_err(|e| format!("解码 TIFF 像素失败: {e}"))?;
-
-    let normalized = decoding_result_to_normalized(result, color_type);
-    let rgba = normalized_samples_to_rgba8(&normalized, color_type, w, h, palette.as_deref())
-        .ok_or_else(|| format!("不支持的 TIFF 色彩类型: {color_type:?}"))?;
-
-    Ok((DynamicImage::ImageRgba8(rgba), page_count, target_page, icc_bytes))
-}
-
-fn load_tiff(
-    path: &Path,
-    requested_page: usize,
-) -> Result<(DynamicImage, usize, usize, Option<Vec<u8>>), String> {
-    if let Ok(ok) = try_decode_tiff_inner(path, requested_page) {
-        return Ok(ok);
-    }
-    // 优先回退给 Windows WIC 原生 TIFF 解码器（覆盖 LZW/JPEG/Zip 等各类特殊子格式）
-    if let Ok((w, h, rgba, count, cur)) = crate::win_wic::decode_image_wic(path, requested_page) {
-        if let Some(img) = RgbaImage::from_raw(w, h, rgba) {
-            return Ok((DynamicImage::ImageRgba8(img), count, cur, None));
-        }
-    }
-    // 最后回退给 image crate
-    let fallback = image::open(path).map_err(|e| format!("TIFF 解码失败: {e}"))?;
-    Ok((fallback, 1, 0, None))
-}
-
 /// 统一快速读取图片头尺寸（支持 TIFF 无限制、SVG、PSD、WIC 格式与 RAW）
 pub fn read_image_dimensions(path: &Path) -> Result<(u32, u32), String> {
     let ext = file_ext_lower(path);
@@ -783,11 +418,15 @@ pub fn read_image_dimensions(path: &Path) -> Result<(u32, u32), String> {
 
 /// 解析 EXIF `DateTimeOriginal` 为 Unix 时间戳（用于全盘扫描时间线排序）
 pub fn parse_exif_taken_ts(path: &Path) -> Option<i64> {
-    let file = File::open(path).ok()?;
-    let mut bufreader = BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut bufreader).ok()?;
-    let field = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY)?;
-    let s = field.display_value().to_string();
+    let s = if is_tiff_ext(path) {
+        read_tiff_exif(path).date_taken?
+    } else {
+        let file = File::open(path).ok()?;
+        let mut bufreader = BufReader::new(file);
+        let exif = exif::Reader::new().read_from_container(&mut bufreader).ok()?;
+        let field = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY)?;
+        field.display_value().to_string()
+    };
     // 典型格式: "2024-08-15 14:30:22" 或 "2024:08:15 14:30:22"
     let clean = s.trim().trim_matches('"').replace(':', "-");
     let mut parts = clean.split_whitespace();
@@ -876,6 +515,7 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
                 orig_height: h,
                 rgba: first,
                 orig_rgba: None,
+                tile_source: None,
                 frames,
                 page_count: 1,
                 current_page: 0,
@@ -898,6 +538,7 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
             orig_height: height,
             rgba,
             orig_rgba: None,
+            tile_source: None,
             frames: Vec::new(),
             page_count: 1,
             current_page: 0,
@@ -909,10 +550,180 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
         });
     }
 
-    let (raw_img, page_count, current_page, format_name, icc_bytes) = if is_tiff_ext(path) {
-        let (img, count, cur, icc) = load_tiff(path, page)?;
-        (img, count, cur, "TIFF".to_owned(), icc)
-    } else if is_psd_ext(&ext) {
+    // TIFF 流式解码（避免超大 TIFF 整图读入内存），失败时回退到 WIC 缩放解码
+    if is_tiff_ext(path) {
+        match crate::formats::tiff_stream::decode_display(
+            path,
+            page,
+            MAX_SAFE_TEXTURE_EDGE,
+            MAX_SAFE_TEXTURE_PIXELS,
+            true,
+        ) {
+            Ok(mut d) => {
+                let icc_profile = if let Some(ref bytes) = d.icc {
+                    let desc = crate::color_mgmt::parse_icc_description(bytes);
+                    crate::color_mgmt::convert_rgba_icc_to_srgb(&mut d.rgba, bytes);
+                    desc
+                } else {
+                    None
+                };
+                let (width, height, orig_width, orig_height, rgba, tile_source) =
+                    if exif.orientation != 1 {
+                        if let Some(buf) = RgbaImage::from_raw(d.width, d.height, d.rgba) {
+                            let rotated =
+                                apply_orientation(DynamicImage::ImageRgba8(buf), exif.orientation)
+                                    .to_rgba8();
+                            let (rw, rh) = rotated.dimensions();
+                            let (ow, oh) = if matches!(exif.orientation, 5 | 6 | 7 | 8) {
+                                (d.orig_height, d.orig_width)
+                            } else {
+                                (d.orig_width, d.orig_height)
+                            };
+                            (rw, rh, ow, oh, rotated.into_raw(), None)
+                        } else {
+                            return Err("TIFF 方向旋转缓冲构造失败".to_owned());
+                        }
+                    } else {
+                        (
+                            d.width,
+                            d.height,
+                            d.orig_width,
+                            d.orig_height,
+                            d.rgba,
+                            d.tile_source.map(Arc::new),
+                        )
+                    };
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    orig_width,
+                    orig_height,
+                    rgba,
+                    orig_rgba: None,
+                    tile_source,
+                    frames: Vec::new(),
+                    page_count: d.page_count,
+                    current_page: d.current_page,
+                    format_name: "TIFF".to_owned(),
+                    file_size,
+                    modified_display,
+                    exif,
+                    icc_profile,
+                });
+            }
+            Err(stream_err) => {
+                let (w, h, ow, oh, rgba, count, cur) = crate::win_wic::decode_image_wic_scaled(
+                    path,
+                    page,
+                    MAX_SAFE_TEXTURE_EDGE,
+                    MAX_SAFE_TEXTURE_PIXELS,
+                )
+                .map_err(|wic_err| format!("TIFF 解码失败: {stream_err}; WIC 回退失败: {wic_err}"))?;
+                let (width, height, orig_width, orig_height, rgba) = if exif.orientation != 1 {
+                    if let Some(buf) = RgbaImage::from_raw(w, h, rgba) {
+                        let rotated =
+                            apply_orientation(DynamicImage::ImageRgba8(buf), exif.orientation)
+                                .to_rgba8();
+                        let (rw, rh) = rotated.dimensions();
+                        let (ow2, oh2) = if matches!(exif.orientation, 5 | 6 | 7 | 8) {
+                            (oh, ow)
+                        } else {
+                            (ow, oh)
+                        };
+                        (rw, rh, ow2, oh2, rotated.into_raw())
+                    } else {
+                        return Err("TIFF WIC 缓冲构造失败".to_owned());
+                    }
+                } else {
+                    (w, h, ow, oh, rgba)
+                };
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    orig_width,
+                    orig_height,
+                    rgba,
+                    orig_rgba: None,
+                    tile_source: None,
+                    frames: Vec::new(),
+                    page_count: count,
+                    current_page: cur,
+                    format_name: "TIFF".to_owned(),
+                    file_size,
+                    modified_display,
+                    exif,
+                    icc_profile: None,
+                });
+            }
+        }
+    }
+
+    // 大体积 JPEG 优先走 Windows WIC 硬件/SIMD 缩放解码，大幅降低首帧等待时间
+    if matches!(ext.as_str(), "jpg" | "jpeg") && file_size >= 4 * 1024 * 1024 {
+        if let Ok((w, h, ow, oh, mut rgba, count, cur)) = crate::win_wic::decode_image_wic_scaled(
+            path,
+            0,
+            MAX_SAFE_TEXTURE_EDGE,
+            MAX_SAFE_TEXTURE_PIXELS,
+        ) {
+            let icc_profile = if crate::color_mgmt::is_icc_enabled() {
+                use image::ImageDecoder;
+                let icc_bytes = ImageReader::open(path)
+                    .ok()
+                    .and_then(|r| r.with_guessed_format().ok())
+                    .and_then(|r| r.into_decoder().ok())
+                    .and_then(|mut d| d.icc_profile().ok().flatten());
+                if let Some(ref bytes) = icc_bytes {
+                    let desc = crate::color_mgmt::parse_icc_description(bytes);
+                    crate::color_mgmt::convert_rgba_icc_to_srgb(&mut rgba, bytes);
+                    desc
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (width, height, orig_width, orig_height, rgba) = if exif.orientation != 1 {
+                if let Some(buf) = RgbaImage::from_raw(w, h, rgba) {
+                    let rotated =
+                        apply_orientation(DynamicImage::ImageRgba8(buf), exif.orientation)
+                            .to_rgba8();
+                    let (rw, rh) = rotated.dimensions();
+                    let (ow2, oh2) = if matches!(exif.orientation, 5 | 6 | 7 | 8) {
+                        (oh, ow)
+                    } else {
+                        (ow, oh)
+                    };
+                    (rw, rh, ow2, oh2, rotated.into_raw())
+                } else {
+                    (w, h, ow, oh, Vec::new())
+                }
+            } else {
+                (w, h, ow, oh, rgba)
+            };
+            if !rgba.is_empty() {
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    orig_width,
+                    orig_height,
+                    rgba,
+                    orig_rgba: None,
+                    tile_source: None,
+                    frames: Vec::new(),
+                    page_count: count,
+                    current_page: cur,
+                    format_name: "JPEG".to_owned(),
+                    file_size,
+                    modified_display,
+                    exif,
+                    icc_profile,
+                });
+            }
+        }
+    }
+
+    let (raw_img, page_count, current_page, format_name, icc_bytes) = if is_psd_ext(&ext) {
         let img = crate::formats::psd::decode_psd(path)?;
         (img, 1, 0, "PSD".to_owned(), None)
     } else if is_jxl_ext(&ext) {
@@ -990,6 +801,7 @@ pub fn load_image(path: &Path, page: usize) -> Result<DecodedImage, String> {
         orig_height,
         rgba: rgba_raw,
         orig_rgba,
+        tile_source: None,
         frames: Vec::new(),
         page_count,
         current_page,
@@ -1007,9 +819,18 @@ pub fn load_thumbnail(path: &Path, max_edge: u32) -> Result<(u32, u32, Vec<u8>),
     if is_svg_ext(&ext) {
         return crate::formats::svg::decode_svg(path, max_edge);
     }
-    let img = if is_tiff_ext(path) {
-        load_tiff(path, 0)?.0
-    } else if is_psd_ext(&ext) {
+    if is_tiff_ext(path) {
+        let max_px = (max_edge as u64).saturating_mul(max_edge as u64);
+        if let Ok(d) =
+            crate::formats::tiff_stream::decode_display(path, 0, max_edge, max_px, false)
+        {
+            return Ok((d.width, d.height, d.rgba));
+        }
+        let (w, h, _, _, rgba, _, _) =
+            crate::win_wic::decode_image_wic_scaled(path, 0, max_edge, max_px)?;
+        return Ok((w, h, rgba));
+    }
+    let img = if is_psd_ext(&ext) {
         crate::formats::psd::decode_psd(path)?
     } else if is_jxl_ext(&ext) {
         crate::formats::jxl::decode_jxl(path)?
@@ -1142,6 +963,7 @@ mod tests {
             orig_height: 4,
             rgba: vec![0; 4 * 4 * 4],
             orig_rgba: Some(vec![255; 4 * 4 * 4]),
+            tile_source: None,
             frames: Vec::new(),
             page_count: 1,
             current_page: 0,

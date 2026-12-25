@@ -279,6 +279,10 @@ pub struct BrowserAction {
     pub toggle_favorite: Option<PathBuf>,
     pub delete_path: Option<PathBuf>,
     pub delete_selected: bool,
+    pub move_path: Option<PathBuf>,
+    pub move_selected: bool,
+    pub drag_out_paths: Option<Vec<PathBuf>>,
+    pub delete_dir: Option<PathBuf>,
     pub select_dir: Option<PathBuf>,
     pub hide_dir: Option<PathBuf>,
     pub exit_embedded: bool,
@@ -358,6 +362,10 @@ pub fn show_browser(
         toggle_favorite: None,
         delete_path: None,
         delete_selected: false,
+        move_path: None,
+        move_selected: false,
+        drag_out_paths: None,
+        delete_dir: None,
         select_dir: None,
         hide_dir: None,
         exit_embedded: false,
@@ -629,6 +637,17 @@ pub fn show_browser(
                                 ui.separator();
                                 if ui.button(crate::i18n::tr(crate::i18n::Tr::HideFolder)).clicked() {
                                     action.hide_dir = Some(node.path.clone());
+                                    ui.close_menu();
+                                }
+                                if node.path.parent().is_some()
+                                    && ui
+                                        .button(crate::i18n::t(
+                                            "删除文件夹（移入回收站）",
+                                            "Delete Folder (Recycle Bin)",
+                                        ))
+                                        .clicked()
+                                {
+                                    action.delete_dir = Some(node.path.clone());
                                     ui.close_menu();
                                 }
                             });
@@ -1049,8 +1068,24 @@ pub fn show_browser(
                         let resp = ui.interact(
                             rect,
                             egui::Id::new(("gallery_card", idx)),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         );
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            let drag_dist = ctx.input(|i| {
+                                match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                                    (Some(a), Some(b)) => a.distance(b),
+                                    _ => 0.0,
+                                }
+                            });
+                            if drag_dist > 10.0 {
+                                let paths = if selected_paths.contains(path) && selected_paths.len() > 1 {
+                                    selected_paths.iter().cloned().collect()
+                                } else {
+                                    vec![path.clone()]
+                                };
+                                action.drag_out_paths = Some(paths);
+                            }
+                        }
 
                         cache.request_thumb(path);
                         if !thumb_textures.contains_key(path) {
@@ -1301,6 +1336,25 @@ pub fn show_browser(
                             }
                             if ui.button(crate::i18n::tr(crate::i18n::Tr::Properties)).clicked() {
                                 action.show_properties = Some(path.clone());
+                                ui.close_menu();
+                            }
+                            if selected_paths.contains(path) && selected_paths.len() > 1 {
+                                if ui
+                                    .button(format!(
+                                        "{} ({})",
+                                        crate::i18n::t("移动已选到文件夹...", "Move Selected to Folder..."),
+                                        selected_paths.len()
+                                    ))
+                                    .clicked()
+                                {
+                                    action.move_selected = true;
+                                    ui.close_menu();
+                                }
+                            } else if ui
+                                .button(crate::i18n::t("移动到文件夹...", "Move to Folder..."))
+                                .clicked()
+                            {
+                                action.move_path = Some(path.clone());
                                 ui.close_menu();
                             }
                             ui.separator();

@@ -66,6 +66,7 @@ pub struct AppConfig {
     pub min_image_kb: u64,
     pub filter_corrupt_images: bool,
     pub avoid_network_and_cloud: bool,
+    pub allow_cloud_thumb_download: bool,
     pub custom_excluded_dirs: Vec<PathBuf>,
     pub wheel_switch_image: bool,
     pub enable_icc_color_mgmt: bool,
@@ -100,6 +101,7 @@ impl Default for AppConfig {
             min_image_kb: 15,
             filter_corrupt_images: true,
             avoid_network_and_cloud: true,
+            allow_cloud_thumb_download: true,
             custom_excluded_dirs: Vec::new(),
             wheel_switch_image: false,
             enable_icc_color_mgmt: true,
@@ -197,7 +199,7 @@ impl AppConfig {
             Language::EnUs => "en",
         };
         let mut out = format!(
-            "filmstrip_dock={dock}\nrecursive_default={}\ngallery_layout={layout}\nsort_by={sort_str}\nthumb_size={:.1}\nshow_dir_tree={}\nhas_scanned_once={}\nfilter_small_images={}\nmin_image_edge={}\nmin_image_kb={}\nfilter_corrupt_images={}\navoid_network_and_cloud={}\nwheel_switch_image={}\nenable_icc_color_mgmt={}\nlanguage={lang_str}\nauto_check_updates={}\nstartup_screen={startup_str}\nlast_view={last_view_str}\nai_endpoint={}\nai_model={}\nai_api_key={}\nai_auto_launch={}\ntheme_mode={theme_str}\ncustom_accent={accent_str}\nlast_dir={last_dir}\n",
+            "filmstrip_dock={dock}\nrecursive_default={}\ngallery_layout={layout}\nsort_by={sort_str}\nthumb_size={:.1}\nshow_dir_tree={}\nhas_scanned_once={}\nfilter_small_images={}\nmin_image_edge={}\nmin_image_kb={}\nfilter_corrupt_images={}\navoid_network_and_cloud={}\nallow_cloud_thumb_download={}\nwheel_switch_image={}\nenable_icc_color_mgmt={}\nlanguage={lang_str}\nauto_check_updates={}\nstartup_screen={startup_str}\nlast_view={last_view_str}\nai_endpoint={}\nai_model={}\nai_api_key={}\nai_auto_launch={}\ntheme_mode={theme_str}\ncustom_accent={accent_str}\nlast_dir={last_dir}\n",
             self.recursive_default,
             self.thumb_size,
             self.show_dir_tree,
@@ -207,6 +209,7 @@ impl AppConfig {
             self.min_image_kb,
             self.filter_corrupt_images,
             self.avoid_network_and_cloud,
+            self.allow_cloud_thumb_download,
             self.wheel_switch_image,
             self.enable_icc_color_mgmt,
             self.auto_check_updates,
@@ -309,6 +312,9 @@ impl AppConfig {
                 }
                 "avoid_network_and_cloud" => {
                     cfg.avoid_network_and_cloud = v.trim() != "false";
+                }
+                "allow_cloud_thumb_download" => {
+                    cfg.allow_cloud_thumb_download = v.trim() != "false";
                 }
                 "wheel_switch_image" => {
                     cfg.wheel_switch_image = v.trim() == "true";
@@ -445,6 +451,7 @@ mod tests {
             min_image_kb: 32,
             filter_corrupt_images: true,
             avoid_network_and_cloud: false,
+            allow_cloud_thumb_download: true,
             custom_excluded_dirs: vec![PathBuf::from(r"D:\Cache")],
             wheel_switch_image: true,
             enable_icc_color_mgmt: false,

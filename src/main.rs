@@ -6,6 +6,7 @@ mod cache;
 mod cli;
 mod color_mgmt;
 mod config;
+mod dedup;
 mod device_scanner;
 mod fonts;
 mod formats;

@@ -142,6 +142,36 @@ mod imp {
         }
     }
 
+    /// 批量安全删除文件至 Windows 回收站（单次 Shell 调用处理一批，速度提升数十倍）
+    pub fn delete_batch_to_recycle_bin(paths: &[std::path::PathBuf]) -> Result<(), String> {
+        const FOF_NOERRORUI: u16 = 0x0400;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut wide: Vec<u16> = Vec::new();
+        for p in paths {
+            wide.extend(p.as_os_str().encode_wide());
+            wide.push(0);
+        }
+        wide.push(0); // 双空结尾
+        let mut op = ShFileOpStructW {
+            hwnd: 0,
+            w_func: FO_DELETE,
+            p_from: wide.as_ptr(),
+            p_to: ptr::null(),
+            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+            f_any_operations_aborted: 0,
+            h_name_mappings: ptr::null_mut(),
+            lpsz_progress_title: ptr::null(),
+        };
+        let res = unsafe { SHFileOperationW(&mut op) };
+        if res == 0 && op.f_any_operations_aborted == 0 {
+            Ok(())
+        } else {
+            Err(format!("批量删除至回收站失败 (code={res})"))
+        }
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn SystemParametersInfoW(
@@ -689,6 +719,11 @@ pub fn delete_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+pub fn delete_batch_to_recycle_bin(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    imp::delete_batch_to_recycle_bin(paths)
+}
+
+#[cfg(target_os = "windows")]
 pub fn copy_image_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     imp::copy_image_to_clipboard(width, height, rgba)
 }
@@ -698,6 +733,11 @@ pub fn reveal_in_explorer(_path: &std::path::Path) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn delete_to_recycle_bin(_path: &std::path::Path) -> Result<(), String> {
+    Err("仅支持 Windows 平台".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn delete_batch_to_recycle_bin(_paths: &[std::path::PathBuf]) -> Result<(), String> {
     Err("仅支持 Windows 平台".to_owned())
 }
 
@@ -832,7 +872,18 @@ pub fn is_window_maximized(_hwnd: isize) -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn toggle_maximize_window(_hwnd: isize) {}
 
-/// 零下载从 Windows Shell 缓存获取云端占位文件缩略图（SIIGBF_INCACHEONLY 确保绝不触发云端原图下载）
+static ALLOW_CLOUD_THUMB_DOWNLOAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_allow_cloud_thumb_download(allow: bool) {
+    ALLOW_CLOUD_THUMB_DOWNLOAD.store(allow, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn allow_cloud_thumb_download() -> bool {
+    ALLOW_CLOUD_THUMB_DOWNLOAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 从 Windows Shell 获取云端占位文件缩略图（优先仅读本地缓存；允许时回退到仅拉取云端缩略图，不下载原图）
 #[cfg(target_os = "windows")]
 pub fn get_shell_thumbnail(
     path: &std::path::Path,
@@ -988,8 +1039,8 @@ pub fn get_shell_thumbnail(
     let factory_guard = ComObj(factory);
 
     let mut hbitmap: isize = 0;
-    let flags = SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK;
-    let hr = unsafe {
+    let flags_cache = SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK;
+    let mut hr = unsafe {
         let vtable = *(factory_guard.0 as *const *const usize);
         // IShellItemImageFactory::GetImage vtable index = 3
         let get_image: extern "system" fn(*mut c_void, Size, i32, *mut isize) -> i32 =
@@ -1000,10 +1051,28 @@ pub fn get_shell_thumbnail(
                 cx: max_edge as i32,
                 cy: max_edge as i32,
             },
-            flags,
+            flags_cache,
             &mut hbitmap,
         )
     };
+    if (hr < 0 || hbitmap == 0) && allow_cloud_thumb_download() {
+        hbitmap = 0;
+        let flags_cloud = SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK;
+        hr = unsafe {
+            let vtable = *(factory_guard.0 as *const *const usize);
+            let get_image: extern "system" fn(*mut c_void, Size, i32, *mut isize) -> i32 =
+                std::mem::transmute(*vtable.add(3));
+            get_image(
+                factory_guard.0,
+                Size {
+                    cx: max_edge as i32,
+                    cy: max_edge as i32,
+                },
+                flags_cloud,
+                &mut hbitmap,
+            )
+        };
+    }
     if hr < 0 || hbitmap == 0 {
         return Err("Shell 缓存中无缩略图".to_owned());
     }
@@ -1377,4 +1446,516 @@ pub fn open_windows_default_apps() {
             .arg("ms-settings:defaultapps")
             .spawn();
     }
+}
+
+/// 原生 Windows OLE 拖拽文件到其它应用（CF_HDROP + IDataObject + IDropSource + DoDragDrop）
+#[cfg(target_os = "windows")]
+pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    if paths.is_empty() {
+        return Ok(());
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    impl PartialEq for Guid {
+        fn eq(&self, other: &Self) -> bool {
+            self.data1 == other.data1
+                && self.data2 == other.data2
+                && self.data3 == other.data3
+                && self.data4 == other.data4
+        }
+    }
+
+    const IID_IUNKNOWN: Guid = Guid {
+        data1: 0x0000_0000,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_IDATAOBJECT: Guid = Guid {
+        data1: 0x0000_010E,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_IDROPSOURCE: Guid = Guid {
+        data1: 0x0000_0121,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_IENUMFORMATETC: Guid = Guid {
+        data1: 0x0000_0103,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+    const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+    const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+    const DV_E_FORMATETC: i32 = 0x8004_0064_u32 as i32;
+    const DRAGDROP_S_DROP: i32 = 0x0004_0100;
+    const DRAGDROP_S_CANCEL: i32 = 0x0004_0101;
+    const DRAGDROP_S_USEDEFAULTCURSORS: i32 = 0x0004_0102;
+    const DROPEFFECT_COPY: u32 = 1;
+    const DROPEFFECT_LINK: u32 = 4;
+    const MK_LBUTTON: u32 = 0x0001;
+    const CF_HDROP: u16 = 15;
+    const DVASPECT_CONTENT: u32 = 1;
+    const TYMED_HGLOBAL: u32 = 1;
+    const DATADIR_GET: u32 = 1;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const GMEM_ZEROINIT: u32 = 0x0040;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FormatEtc {
+        cf_format: u16,
+        ptd: *mut c_void,
+        dw_aspect: u32,
+        lindex: i32,
+        tymed: u32,
+    }
+
+    #[repr(C)]
+    struct StgMedium {
+        tymed: u32,
+        hglobal: isize,
+        p_unk_for_release: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn OleInitialize(pv_reserved: *mut c_void) -> i32;
+        fn OleUninitialize();
+        fn DoDragDrop(
+            p_data_obj: *mut c_void,
+            p_drop_source: *mut c_void,
+            dw_ok_effects: u32,
+            pdw_effect: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+        fn GlobalLock(h_mem: isize) -> *mut u8;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalFree(h_mem: isize) -> isize;
+    }
+
+    fn build_hdrop(paths: &[std::path::PathBuf]) -> isize {
+        let mut wide: Vec<u16> = Vec::new();
+        for p in paths {
+            wide.extend(p.as_os_str().encode_wide());
+            wide.push(0);
+        }
+        wide.push(0);
+        let hdr_size = std::mem::size_of::<DropFiles>();
+        let total = hdr_size + wide.len() * 2;
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total);
+            if h == 0 {
+                return 0;
+            }
+            let ptr = GlobalLock(h);
+            if ptr.is_null() {
+                GlobalFree(h);
+                return 0;
+            }
+            let df = DropFiles {
+                p_files: hdr_size as u32,
+                pt_x: 0,
+                pt_y: 0,
+                f_nc: 0,
+                f_wide: 1,
+            };
+            ptr::copy_nonoverlapping(&df as *const DropFiles as *const u8, ptr, hdr_size);
+            ptr::copy_nonoverlapping(
+                wide.as_ptr() as *const u8,
+                ptr.add(hdr_size),
+                wide.len() * 2,
+            );
+            GlobalUnlock(h);
+            h
+        }
+    }
+
+    fn hdrop_format() -> FormatEtc {
+        FormatEtc {
+            cf_format: CF_HDROP,
+            ptd: ptr::null_mut(),
+            dw_aspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL,
+        }
+    }
+
+    // --- IEnumFORMATETC ---
+    #[repr(C)]
+    struct EnumFmtVtbl {
+        query_interface: extern "system" fn(*mut EnumFmtObj, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: extern "system" fn(*mut EnumFmtObj) -> u32,
+        release: extern "system" fn(*mut EnumFmtObj) -> u32,
+        next: extern "system" fn(*mut EnumFmtObj, u32, *mut FormatEtc, *mut u32) -> i32,
+        skip: extern "system" fn(*mut EnumFmtObj, u32) -> i32,
+        reset: extern "system" fn(*mut EnumFmtObj) -> i32,
+        clone: extern "system" fn(*mut EnumFmtObj, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct EnumFmtObj {
+        vtbl: *const EnumFmtVtbl,
+        refs: AtomicU32,
+        index: AtomicU32,
+    }
+
+    extern "system" fn ef_qi(this: *mut EnumFmtObj, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+        unsafe {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            if *riid == IID_IUNKNOWN || *riid == IID_IENUMFORMATETC {
+                *ppv = this as *mut c_void;
+                ef_addref(this);
+                S_OK
+            } else {
+                *ppv = ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+    extern "system" fn ef_addref(this: *mut EnumFmtObj) -> u32 {
+        unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+    extern "system" fn ef_release(this: *mut EnumFmtObj) -> u32 {
+        unsafe {
+            let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this));
+            }
+            prev - 1
+        }
+    }
+    extern "system" fn ef_next(
+        this: *mut EnumFmtObj,
+        celt: u32,
+        rgelt: *mut FormatEtc,
+        fetched: *mut u32,
+    ) -> i32 {
+        unsafe {
+            let idx = (*this).index.load(Ordering::Relaxed);
+            if celt > 0 && idx == 0 && !rgelt.is_null() {
+                *rgelt = hdrop_format();
+                (*this).index.store(1, Ordering::Relaxed);
+                if !fetched.is_null() {
+                    *fetched = 1;
+                }
+                if celt == 1 { S_OK } else { S_FALSE }
+            } else {
+                if !fetched.is_null() {
+                    *fetched = 0;
+                }
+                S_FALSE
+            }
+        }
+    }
+    extern "system" fn ef_skip(this: *mut EnumFmtObj, celt: u32) -> i32 {
+        unsafe {
+            let next = (*this).index.load(Ordering::Relaxed).saturating_add(celt);
+            (*this).index.store(next.min(1), Ordering::Relaxed);
+            if next <= 1 { S_OK } else { S_FALSE }
+        }
+    }
+    extern "system" fn ef_reset(this: *mut EnumFmtObj) -> i32 {
+        unsafe {
+            (*this).index.store(0, Ordering::Relaxed);
+            S_OK
+        }
+    }
+    extern "system" fn ef_clone(this: *mut EnumFmtObj, ppv: *mut *mut c_void) -> i32 {
+        unsafe {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            let obj = Box::new(EnumFmtObj {
+                vtbl: &ENUM_FMT_VTBL,
+                refs: AtomicU32::new(1),
+                index: AtomicU32::new((*this).index.load(Ordering::Relaxed)),
+            });
+            *ppv = Box::into_raw(obj) as *mut c_void;
+            S_OK
+        }
+    }
+
+    static ENUM_FMT_VTBL: EnumFmtVtbl = EnumFmtVtbl {
+        query_interface: ef_qi,
+        add_ref: ef_addref,
+        release: ef_release,
+        next: ef_next,
+        skip: ef_skip,
+        reset: ef_reset,
+        clone: ef_clone,
+    };
+
+    // --- IDropSource ---
+    #[repr(C)]
+    struct DropSourceVtbl {
+        query_interface: extern "system" fn(*mut DropSourceObj, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: extern "system" fn(*mut DropSourceObj) -> u32,
+        release: extern "system" fn(*mut DropSourceObj) -> u32,
+        query_continue_drag: extern "system" fn(*mut DropSourceObj, i32, u32) -> i32,
+        give_feedback: extern "system" fn(*mut DropSourceObj, u32) -> i32,
+    }
+
+    #[repr(C)]
+    struct DropSourceObj {
+        vtbl: *const DropSourceVtbl,
+        refs: AtomicU32,
+    }
+
+    extern "system" fn ds_qi(this: *mut DropSourceObj, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+        unsafe {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            if *riid == IID_IUNKNOWN || *riid == IID_IDROPSOURCE {
+                *ppv = this as *mut c_void;
+                ds_addref(this);
+                S_OK
+            } else {
+                *ppv = ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+    extern "system" fn ds_addref(this: *mut DropSourceObj) -> u32 {
+        unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+    extern "system" fn ds_release(this: *mut DropSourceObj) -> u32 {
+        unsafe {
+            let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this));
+            }
+            prev - 1
+        }
+    }
+    extern "system" fn ds_query_continue(_this: *mut DropSourceObj, esc: i32, grf_key: u32) -> i32 {
+        if esc != 0 {
+            DRAGDROP_S_CANCEL
+        } else if (grf_key & MK_LBUTTON) == 0 {
+            DRAGDROP_S_DROP
+        } else {
+            S_OK
+        }
+    }
+    extern "system" fn ds_give_feedback(_this: *mut DropSourceObj, _effect: u32) -> i32 {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+
+    static DROP_SOURCE_VTBL: DropSourceVtbl = DropSourceVtbl {
+        query_interface: ds_qi,
+        add_ref: ds_addref,
+        release: ds_release,
+        query_continue_drag: ds_query_continue,
+        give_feedback: ds_give_feedback,
+    };
+
+    // --- IDataObject ---
+    #[repr(C)]
+    struct DataObjVtbl {
+        query_interface: extern "system" fn(*mut DataObj, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: extern "system" fn(*mut DataObj) -> u32,
+        release: extern "system" fn(*mut DataObj) -> u32,
+        get_data: extern "system" fn(*mut DataObj, *const FormatEtc, *mut StgMedium) -> i32,
+        get_data_here: extern "system" fn(*mut DataObj, *const FormatEtc, *mut StgMedium) -> i32,
+        query_get_data: extern "system" fn(*mut DataObj, *const FormatEtc) -> i32,
+        get_canonical_format_etc: extern "system" fn(*mut DataObj, *const FormatEtc, *mut FormatEtc) -> i32,
+        set_data: extern "system" fn(*mut DataObj, *const FormatEtc, *const StgMedium, i32) -> i32,
+        enum_format_etc: extern "system" fn(*mut DataObj, u32, *mut *mut c_void) -> i32,
+        d_advise: extern "system" fn(*mut DataObj, *const FormatEtc, u32, *mut c_void, *mut u32) -> i32,
+        d_unadvise: extern "system" fn(*mut DataObj, u32) -> i32,
+        enum_d_advise: extern "system" fn(*mut DataObj, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct DataObj {
+        vtbl: *const DataObjVtbl,
+        refs: AtomicU32,
+        paths: Vec<std::path::PathBuf>,
+    }
+
+    extern "system" fn do_qi(this: *mut DataObj, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+        unsafe {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            if *riid == IID_IUNKNOWN || *riid == IID_IDATAOBJECT {
+                *ppv = this as *mut c_void;
+                do_addref(this);
+                S_OK
+            } else {
+                *ppv = ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+    extern "system" fn do_addref(this: *mut DataObj) -> u32 {
+        unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+    extern "system" fn do_release(this: *mut DataObj) -> u32 {
+        unsafe {
+            let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this));
+            }
+            prev - 1
+        }
+    }
+    extern "system" fn do_get_data(this: *mut DataObj, fmt: *const FormatEtc, med: *mut StgMedium) -> i32 {
+        unsafe {
+            if fmt.is_null() || med.is_null() {
+                return E_POINTER;
+            }
+            if (*fmt).cf_format != CF_HDROP || ((*fmt).tymed & TYMED_HGLOBAL) == 0 {
+                return DV_E_FORMATETC;
+            }
+            let h = build_hdrop(&(*this).paths);
+            if h == 0 {
+                return E_NOTIMPL;
+            }
+            *med = StgMedium {
+                tymed: TYMED_HGLOBAL,
+                hglobal: h,
+                p_unk_for_release: ptr::null_mut(),
+            };
+            S_OK
+        }
+    }
+    extern "system" fn do_get_data_here(_this: *mut DataObj, _fmt: *const FormatEtc, _med: *mut StgMedium) -> i32 {
+        E_NOTIMPL
+    }
+    extern "system" fn do_query_get_data(_this: *mut DataObj, fmt: *const FormatEtc) -> i32 {
+        unsafe {
+            if !fmt.is_null() && (*fmt).cf_format == CF_HDROP && ((*fmt).tymed & TYMED_HGLOBAL) != 0 {
+                S_OK
+            } else {
+                DV_E_FORMATETC
+            }
+        }
+    }
+    extern "system" fn do_canonical(_this: *mut DataObj, fmt_in: *const FormatEtc, fmt_out: *mut FormatEtc) -> i32 {
+        unsafe {
+            if fmt_in.is_null() || fmt_out.is_null() {
+                return E_POINTER;
+            }
+            *fmt_out = *fmt_in;
+            (*fmt_out).ptd = ptr::null_mut();
+            S_OK
+        }
+    }
+    extern "system" fn do_set_data(_this: *mut DataObj, _fmt: *const FormatEtc, _med: *const StgMedium, _release: i32) -> i32 {
+        E_NOTIMPL
+    }
+    extern "system" fn do_enum_fmt(_this: *mut DataObj, dir: u32, ppv: *mut *mut c_void) -> i32 {
+        unsafe {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            if dir != DATADIR_GET {
+                *ppv = ptr::null_mut();
+                return E_NOTIMPL;
+            }
+            let obj = Box::new(EnumFmtObj {
+                vtbl: &ENUM_FMT_VTBL,
+                refs: AtomicU32::new(1),
+                index: AtomicU32::new(0),
+            });
+            *ppv = Box::into_raw(obj) as *mut c_void;
+            S_OK
+        }
+    }
+    extern "system" fn do_advise(_this: *mut DataObj, _fmt: *const FormatEtc, _advf: u32, _sink: *mut c_void, _conn: *mut u32) -> i32 {
+        E_NOTIMPL
+    }
+    extern "system" fn do_unadvise(_this: *mut DataObj, _conn: u32) -> i32 {
+        E_NOTIMPL
+    }
+    extern "system" fn do_enum_advise(_this: *mut DataObj, _ppv: *mut *mut c_void) -> i32 {
+        E_NOTIMPL
+    }
+
+    static DATA_OBJ_VTBL: DataObjVtbl = DataObjVtbl {
+        query_interface: do_qi,
+        add_ref: do_addref,
+        release: do_release,
+        get_data: do_get_data,
+        get_data_here: do_get_data_here,
+        query_get_data: do_query_get_data,
+        get_canonical_format_etc: do_canonical,
+        set_data: do_set_data,
+        enum_format_etc: do_enum_fmt,
+        d_advise: do_advise,
+        d_unadvise: do_unadvise,
+        enum_d_advise: do_enum_advise,
+    };
+
+    unsafe {
+        let ole_hr = OleInitialize(ptr::null_mut());
+        let data_obj = Box::into_raw(Box::new(DataObj {
+            vtbl: &DATA_OBJ_VTBL,
+            refs: AtomicU32::new(1),
+            paths: paths.to_vec(),
+        }));
+        let drop_src = Box::into_raw(Box::new(DropSourceObj {
+            vtbl: &DROP_SOURCE_VTBL,
+            refs: AtomicU32::new(1),
+        }));
+        let mut effect = 0u32;
+        let _ = DoDragDrop(
+            data_obj as *mut c_void,
+            drop_src as *mut c_void,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+            &mut effect,
+        );
+        do_release(data_obj);
+        ds_release(drop_src);
+        if ole_hr == S_OK || ole_hr == S_FALSE {
+            OleUninitialize();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_file_drag(_paths: &[std::path::PathBuf]) -> Result<(), String> {
+    Ok(())
 }

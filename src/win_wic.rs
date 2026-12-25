@@ -236,6 +236,19 @@ mod imp {
         path: &Path,
         requested_page: usize,
     ) -> Result<(u32, u32, Vec<u8>, usize, usize), String> {
+        let (w, h, _, _, rgba, count, page) =
+            decode_image_wic_scaled(path, requested_page, 0, 0)?;
+        Ok((w, h, rgba, count, page))
+    }
+
+    pub fn decode_image_wic_scaled(
+        path: &Path,
+        requested_page: usize,
+        max_edge: u32,
+        max_pixels: u64,
+    ) -> Result<(u32, u32, u32, u32, Vec<u8>, usize, usize), String> {
+        const WIC_BITMAP_INTERPOLATION_MODE_FANT: u32 = 3;
+
         let _com = ComInitGuard::new()?;
         let factory = create_factory()?;
         let decoder = create_decoder(&factory, path)?;
@@ -243,7 +256,55 @@ mod imp {
         let count = get_frame_count(&decoder);
         let target_page = requested_page.min(count.saturating_sub(1));
         let frame = get_frame(&decoder, target_page as u32)?;
-        let (w, h) = get_size(&frame)?;
+        let (orig_w, orig_h) = get_size(&frame)?;
+
+        let (tw, th, source_ptr) = if let Some(target_edge) =
+            crate::image_loader::compute_safe_display_edge(orig_w, orig_h, max_edge, max_pixels)
+        {
+            let scale = target_edge as f64 / orig_w.max(orig_h) as f64;
+            let sw = ((orig_w as f64 * scale).round() as u32).max(1);
+            let sh = ((orig_h as f64 * scale).round() as u32).max(1);
+
+            // IWICImagingFactory::CreateBitmapScaler vtable index = 11
+            let mut scaler_raw: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                let func: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*factory.vtable().add(11));
+                func(factory.ptr, &mut scaler_raw)
+            };
+            if hr >= 0 {
+                if let Some(scaler) = ComPtr::new(scaler_raw) {
+                    // IWICBitmapScaler::Initialize vtable index = 8
+                    let hr_init = unsafe {
+                        let func: extern "system" fn(
+                            *mut c_void,
+                            *mut c_void,
+                            u32,
+                            u32,
+                            u32,
+                        ) -> i32 = std::mem::transmute(*scaler.vtable().add(8));
+                        func(
+                            scaler.ptr,
+                            frame.ptr,
+                            sw,
+                            sh,
+                            WIC_BITMAP_INTERPOLATION_MODE_FANT,
+                        )
+                    };
+                    if hr_init >= 0 {
+                        (sw, sh, Some(scaler))
+                    } else {
+                        (orig_w, orig_h, None)
+                    }
+                } else {
+                    (orig_w, orig_h, None)
+                }
+            } else {
+                (orig_w, orig_h, None)
+            }
+        } else {
+            (orig_w, orig_h, None)
+        };
 
         // IWICImagingFactory::CreateFormatConverter vtable index = 10
         let mut converter_raw: *mut c_void = ptr::null_mut();
@@ -258,6 +319,10 @@ mod imp {
         let converter =
             ComPtr::new(converter_raw).ok_or_else(|| "WIC 格式转换器指针为空".to_owned())?;
 
+        let src = source_ptr
+            .as_ref()
+            .map_or(frame.ptr, |s| s.ptr);
+
         // IWICFormatConverter::Initialize vtable index = 8
         let hr = unsafe {
             let func: extern "system" fn(
@@ -271,7 +336,7 @@ mod imp {
             ) -> i32 = std::mem::transmute(*converter.vtable().add(8));
             func(
                 converter.ptr,
-                frame.ptr,
+                src,
                 &GUID_WIC_PIXEL_FORMAT_32BPP_RGBA,
                 WIC_BITMAP_DITHER_TYPE_NONE,
                 ptr::null_mut(),
@@ -283,11 +348,11 @@ mod imp {
             return Err(format!("WIC 像素格式转换失败 (0x{:08X})", hr as u32));
         }
 
-        let stride = (w as usize)
+        let stride = (tw as usize)
             .checked_mul(4)
             .ok_or_else(|| "WIC 图像尺寸溢出".to_owned())?;
         let total_bytes = stride
-            .checked_mul(h as usize)
+            .checked_mul(th as usize)
             .ok_or_else(|| "WIC 图像内存溢出".to_owned())?;
         let mut rgba = vec![0u8; total_bytes];
 
@@ -312,7 +377,7 @@ mod imp {
             return Err(format!("WIC 拷贝像素失败 (0x{:08X})", hr as u32));
         }
 
-        Ok((w, h, rgba, count, target_page))
+        Ok((tw, th, orig_w, orig_h, rgba, count, target_page))
     }
 }
 
@@ -330,6 +395,26 @@ pub fn decode_image_wic(
     _requested_page: usize,
 ) -> Result<(u32, u32, Vec<u8>, usize, usize), String> {
     Err("WIC 解码仅在 Windows 平台可用".to_owned())
+}
+
+#[cfg(target_os = "windows")]
+pub fn decode_image_wic_scaled(
+    path: &Path,
+    requested_page: usize,
+    max_edge: u32,
+    max_pixels: u64,
+) -> Result<(u32, u32, u32, u32, Vec<u8>, usize, usize), String> {
+    imp::decode_image_wic_scaled(path, requested_page, max_edge, max_pixels)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn decode_image_wic_scaled(
+    _path: &Path,
+    _requested_page: usize,
+    _max_edge: u32,
+    _max_pixels: u64,
+) -> Result<(u32, u32, u32, u32, Vec<u8>, usize, usize), String> {
+    Err("WIC 缩放解码仅在 Windows 平台可用".to_owned())
 }
 
 #[cfg(target_os = "windows")]

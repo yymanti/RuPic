@@ -34,6 +34,7 @@ impl DockSide {
 pub struct FilmstripAction {
     pub select_index: Option<usize>,
     pub open_settings: bool,
+    pub drag_out_path: Option<PathBuf>,
 }
 
 /// 计算居中裁剪（aspect-fill）的 UV 矩形，让缩略图无黑边、不变形地撑满容器
@@ -82,6 +83,7 @@ pub fn show_filmstrip(
     let mut action = FilmstripAction {
         select_index: None,
         open_settings: false,
+        drag_out_path: None,
     };
 
     if files.is_empty() {
@@ -206,8 +208,19 @@ pub fn show_filmstrip(
                 let resp = ui.interact(
                     rect,
                     egui::Id::new(("filmstrip_slot", idx)),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
+                if resp.dragged_by(egui::PointerButton::Primary) {
+                    let drag_dist = ctx.input(|i| {
+                        match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                            (Some(a), Some(b)) => a.distance(b),
+                            _ => 0.0,
+                        }
+                    });
+                    if drag_dist > 12.0 {
+                        action.drag_out_path = Some(path.clone());
+                    }
+                }
 
                 cache.request_thumb(path);
                 if !thumb_textures.contains_key(path) {

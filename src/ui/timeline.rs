@@ -84,6 +84,9 @@ pub struct TimelineAction {
     pub toggle_favorite: Option<PathBuf>,
     pub delete_path: Option<PathBuf>,
     pub delete_selected: bool,
+    pub move_path: Option<PathBuf>,
+    pub move_selected: bool,
+    pub drag_out_paths: Option<Vec<PathBuf>>,
     pub start_scan: bool,
     pub toggle_pause: bool,
     pub refresh_db: bool,
@@ -108,6 +111,33 @@ fn ts_to_ymd(ts: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year as i32, m as u32, d as u32)
+}
+
+fn draw_lock_icon(painter: &egui::Painter, center: Pos2, color: Color32, hole_color: Color32) {
+    let body = Rect::from_center_size(Pos2::new(center.x, center.y + 1.4), Vec2::new(8.4, 6.0));
+    let stroke = Stroke::new(1.25_f32, color);
+    // 锁梁 U 形圆弧
+    let arc_center = Pos2::new(center.x, body.top() - 0.8);
+    let r = 2.6_f32;
+    let pts: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / 8.0);
+            Pos2::new(arc_center.x - r * a.cos(), arc_center.y - r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+    painter.line_segment(
+        [Pos2::new(arc_center.x - r, arc_center.y), Pos2::new(arc_center.x - r, body.top() + 0.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(arc_center.x + r, arc_center.y), Pos2::new(arc_center.x + r, body.top() + 0.5)],
+        stroke,
+    );
+    // 锁体
+    painter.rect_filled(body, CornerRadius::same(2), color);
+    // 锁孔
+    painter.circle_filled(body.center(), 1.1, hole_color);
 }
 
 fn cover_uv(tex_size: Vec2, slot_size: Vec2) -> Rect {
@@ -228,6 +258,9 @@ pub fn show_timeline(
         toggle_favorite: None,
         delete_path: None,
         delete_selected: false,
+        move_path: None,
+        move_selected: false,
+        drag_out_paths: None,
         start_scan: false,
         toggle_pause: false,
         refresh_db: false,
@@ -372,7 +405,8 @@ pub fn show_timeline(
                                         depth: usize,
                                         ancestors: &[bool],
                                         is_last: bool,
-                                        selected: bool|
+                                        selected: bool,
+                                        locked: bool|
                          -> egui::Response {
                             let (rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), row_h),
@@ -412,7 +446,7 @@ pub fn show_timeline(
                                 line_stroke,
                             );
                             let text_x = base_x + depth as f32 * indent_step + 14.0;
-                            p.text(
+                            let text_rect = p.text(
                                 Pos2::new(text_x, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 label,
@@ -423,6 +457,19 @@ pub fn show_timeline(
                                     theme::text_primary()
                                 },
                             );
+                            if locked {
+                                let icon_color = if selected {
+                                    Color32::WHITE
+                                } else {
+                                    theme::accent()
+                                };
+                                draw_lock_icon(
+                                    p,
+                                    Pos2::new(text_rect.right() + 9.0, rect.center().y),
+                                    icon_color,
+                                    if selected { theme::accent_bg() } else { theme::bg_surface() },
+                                );
+                            }
                             p.text(
                                 Pos2::new(rect.right() - 6.0, rect.center().y),
                                 egui::Align2::RIGHT_CENTER,
@@ -441,6 +488,7 @@ pub fn show_timeline(
                             &[],
                             false,
                             time_tree.selected == TimeFilter::All,
+                            false,
                         );
                         if all_resp.clicked() {
                             time_tree.selected = TimeFilter::All;
@@ -473,9 +521,7 @@ pub fn show_timeline(
                             let y_sel = time_tree.selected == y_filter;
                             let y_locked = time_tree.locked_filter == Some(y_filter);
                             let y_label = if crate::i18n::is_english() {
-                                if y_locked { format!("{year} [Locked]") } else { format!("{year}") }
-                            } else if y_locked {
-                                format!("{year} 年 [锁]")
+                                format!("{year}")
                             } else {
                                 format!("{year} 年")
                             };
@@ -487,6 +533,7 @@ pub fn show_timeline(
                                 &[],
                                 y_last,
                                 y_sel,
+                                y_locked,
                             );
                             if y_resp.clicked() {
                                 if y_sel {
@@ -547,9 +594,7 @@ pub fn show_timeline(
                                 let m_sel = time_tree.selected == m_filter;
                                 let m_locked = time_tree.locked_filter == Some(m_filter);
                                 let m_label = if crate::i18n::is_english() {
-                                    if m_locked { format!("{month:02} [Locked]") } else { format!("{month:02}") }
-                                } else if m_locked {
-                                    format!("{month:02} 月 [锁]")
+                                    format!("{month:02}")
                                 } else {
                                     format!("{month:02} 月")
                                 };
@@ -562,6 +607,7 @@ pub fn show_timeline(
                                     &m_anc,
                                     m_last,
                                     m_sel,
+                                    m_locked,
                                 );
                                 if m_resp.clicked() {
                                     if m_sel {
@@ -621,9 +667,7 @@ pub fn show_timeline(
                                     let d_sel = time_tree.selected == d_filter;
                                     let d_locked = time_tree.locked_filter == Some(d_filter);
                                     let d_label = if crate::i18n::is_english() {
-                                        if d_locked { format!("{day:02} [Locked]") } else { format!("{day:02}") }
-                                    } else if d_locked {
-                                        format!("{day:02} 日 [锁]")
+                                        format!("{day:02}")
                                     } else {
                                         format!("{day:02} 日")
                                     };
@@ -636,6 +680,7 @@ pub fn show_timeline(
                                         &d_anc,
                                         d_last,
                                         d_sel,
+                                        d_locked,
                                     );
                                     if d_resp.clicked() {
                                         time_tree.selected = d_filter;
@@ -1001,9 +1046,9 @@ pub fn show_timeline(
                         .show(ui, |ui| {
                             ui.add_space(28.0);
                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                            match time_tree.selected {
-                                TimeFilter::Month(sy, sm) | TimeFilter::Day(sy, sm, _) => {
-                                    // 月视图下：粗条为月，细条为日
+                            match time_tree.locked_filter {
+                                Some(TimeFilter::Month(sy, sm)) => {
+                                    // 仅在锁定到某月时：粗条为月，细条为日
                                     let mut days_map: BTreeMap<u32, usize> = BTreeMap::new();
                                     let mut m_total = 0usize;
                                     for rec in records {
@@ -1013,12 +1058,12 @@ pub fn show_timeline(
                                             *days_map.entry(d).or_insert(0) += 1;
                                         }
                                     }
-                                    let m_active =
-                                        matches!(time_tree.selected, TimeFilter::Month(_, _));
+                                    let m_active = matches!(time_tree.selected, TimeFilter::Month(y, m) if y == sy && m == sm);
                                     let (m_rect, m_resp) =
                                         ui.allocate_exact_size(Vec2::new(22.0, 12.0), Sense::click());
                                     let m_hov = m_resp.hovered();
                                     if m_hov {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                         ctx.request_repaint();
                                     }
                                     let bw = if m_hov { 14.0 + pulse * 5.0 } else if m_active { 16.0 } else { 14.0 };
@@ -1030,14 +1075,20 @@ pub fn show_timeline(
                                         bc,
                                     );
                                     if m_resp.on_hover_tip(format!("{sy:04}/{sm:02} · {m_total}")).clicked() {
-                                        time_tree.selected = if m_active { TimeFilter::All } else { TimeFilter::Month(sy, sm) };
+                                        let target = if m_active { TimeFilter::All } else { TimeFilter::Month(sy, sm) };
+                                        time_tree.selected = target;
+                                        time_tree.scroll_to_target = Some(target);
+                                        if m_active {
+                                            time_tree.locked_filter = None;
+                                        }
                                     }
                                     for (day, d_count) in days_map.into_iter().rev() {
-                                        let d_active = matches!(time_tree.selected, TimeFilter::Day(_, _, sd) if sd == day);
+                                        let d_active = matches!(time_tree.selected, TimeFilter::Day(y, m, sd) if y == sy && m == sm && sd == day);
                                         let (d_rect, d_resp) =
                                             ui.allocate_exact_size(Vec2::new(22.0, 9.0), Sense::click());
                                         let d_hov = d_resp.hovered();
                                         if d_hov {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                             ctx.request_repaint();
                                         }
                                         let dw = if d_hov { 9.0 + pulse * 4.5 } else if d_active { 11.0 } else { 9.0 };
@@ -1049,24 +1100,32 @@ pub fn show_timeline(
                                             dc,
                                         );
                                         if d_resp.on_hover_tip(format!("{sm:02}/{day:02} · {d_count}")).clicked() {
-                                            time_tree.selected = if d_active { TimeFilter::Month(sy, sm) } else { TimeFilter::Day(sy, sm, day) };
+                                            let target = if d_active { TimeFilter::Month(sy, sm) } else { TimeFilter::Day(sy, sm, day) };
+                                            time_tree.selected = target;
+                                            time_tree.scroll_to_target = Some(target);
                                         }
                                     }
                                 }
-                                TimeFilter::All | TimeFilter::Year(_) => {
-                                    // 总视图下：粗条为年，细条为月
+                                _ => {
+                                    // 默认始终展示全部年份与月份：粗条为年，细条为月
                                     let mut ym_tree: BTreeMap<i32, BTreeMap<u32, usize>> = BTreeMap::new();
                                     for rec in records {
                                         let (y, m, _) = ts_to_ymd(rec.taken_ts);
                                         *ym_tree.entry(y).or_default().entry(m).or_insert(0) += 1;
                                     }
+                                    let active_ym = match time_tree.selected {
+                                        TimeFilter::Year(y) => Some((y, None)),
+                                        TimeFilter::Month(y, m) | TimeFilter::Day(y, m, _) => Some((y, Some(m))),
+                                        TimeFilter::All => time_tree.visible_ymd.map(|(y, m, _)| (y, Some(m))),
+                                    };
                                     for (year, months_map) in ym_tree.into_iter().rev() {
                                         let y_count: usize = months_map.values().sum();
-                                        let y_active = matches!(time_tree.selected, TimeFilter::Year(sy) if sy == year);
+                                        let y_active = matches!(active_ym, Some((ay, _)) if ay == year);
                                         let (y_rect, y_resp) =
                                             ui.allocate_exact_size(Vec2::new(22.0, 12.0), Sense::click());
                                         let y_hov = y_resp.hovered();
                                         if y_hov {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                             ctx.request_repaint();
                                         }
                                         let bw = if y_hov { 14.0 + pulse * 5.0 } else if y_active { 16.0 } else { 14.0 };
@@ -1078,25 +1137,41 @@ pub fn show_timeline(
                                             bc,
                                         );
                                         if y_resp.on_hover_tip(format!("{year} · {y_count}")).clicked() {
-                                            time_tree.selected = if y_active { TimeFilter::All } else { TimeFilter::Year(year) };
+                                            let target = TimeFilter::Year(year);
+                                            time_tree.selected = target;
+                                            time_tree.scroll_to_target = Some(target);
+                                            if time_tree.locked_filter.is_some()
+                                                && !matches!(time_tree.locked_filter, Some(TimeFilter::Year(ly)) if ly == year)
+                                            {
+                                                time_tree.locked_filter = None;
+                                            }
                                         }
                                         for (month, m_count) in months_map.into_iter().rev() {
+                                            let m_active = matches!(active_ym, Some((ay, Some(am))) if ay == year && am == month);
                                             let (m_rect, m_resp) =
                                                 ui.allocate_exact_size(Vec2::new(22.0, 9.0), Sense::click());
                                             let m_hov = m_resp.hovered();
                                             if m_hov {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                                 ctx.request_repaint();
                                             }
-                                            let mw = if m_hov { 9.0 + pulse * 4.5 } else { 9.0 };
+                                            let mw = if m_hov { 9.0 + pulse * 4.5 } else if m_active { 11.0 } else { 9.0 };
                                             let mh = if m_hov { 2.8 + pulse * 0.6 } else { 2.2 };
-                                            let mc = if m_hov { theme::accent() } else { Color32::from_rgb(78, 82, 92) };
+                                            let mc = if m_active || m_hov { theme::accent() } else { Color32::from_rgb(78, 82, 92) };
                                             ui.painter().rect_filled(
                                                 Rect::from_min_size(Pos2::new(m_rect.left() + 2.0, m_rect.center().y - mh * 0.5), Vec2::new(mw, mh)),
                                                 CornerRadius::same(2),
                                                 mc,
                                             );
                                             if m_resp.on_hover_tip(format!("{year}/{month:02} · {m_count}")).clicked() {
-                                                time_tree.selected = TimeFilter::Month(year, month);
+                                                let target = TimeFilter::Month(year, month);
+                                                time_tree.selected = target;
+                                                time_tree.scroll_to_target = Some(target);
+                                                if time_tree.locked_filter.is_some()
+                                                    && !matches!(time_tree.locked_filter, Some(TimeFilter::Month(ly, lm)) if ly == year && lm == month)
+                                                {
+                                                    time_tree.locked_filter = None;
+                                                }
                                             }
                                         }
                                     }
@@ -1543,6 +1618,25 @@ fn render_timeline_gallery(
                                 }
                                 if ui.button(crate::i18n::tr(crate::i18n::Tr::Properties)).clicked() {
                                     action.show_properties = Some(rec.path.clone());
+                                    ui.close_menu();
+                                }
+                                if selected_paths.contains(&rec.path) && selected_paths.len() > 1 {
+                                    if ui
+                                        .button(format!(
+                                            "{} ({})",
+                                            crate::i18n::t("移动已选到文件夹...", "Move Selected to Folder..."),
+                                            selected_paths.len()
+                                        ))
+                                        .clicked()
+                                    {
+                                        action.move_selected = true;
+                                        ui.close_menu();
+                                    }
+                                } else if ui
+                                    .button(crate::i18n::t("移动到文件夹...", "Move to Folder..."))
+                                    .clicked()
+                                {
+                                    action.move_path = Some(rec.path.clone());
                                     ui.close_menu();
                                 }
                                 ui.separator();

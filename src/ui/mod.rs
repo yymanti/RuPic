@@ -1,5 +1,6 @@
 pub mod ai_window;
 pub mod browser;
+pub mod dedup_window;
 pub mod editor;
 pub mod filmstrip;
 pub mod icons;

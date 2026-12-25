@@ -97,6 +97,7 @@ pub struct CanvasAction {
     pub ai_vision: Option<usize>,
     pub show_properties: bool,
     pub toggle_favorite: bool,
+    pub move_to_folder: bool,
     pub delete_to_recycle_bin: bool,
 }
 
@@ -450,6 +451,10 @@ pub fn render_image_canvas(
             };
             if ui.button(fav_label).clicked() {
                 action.toggle_favorite = true;
+                ui.close_menu();
+            }
+            if ui.button(crate::i18n::t("移动到文件夹...", "Move to Folder...")).clicked() {
+                action.move_to_folder = true;
                 ui.close_menu();
             }
             ui.separator();

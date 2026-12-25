@@ -27,6 +27,7 @@ pub fn show_settings_panel(
     min_image_kb: &mut u64,
     filter_corrupt_images: &mut bool,
     avoid_network_and_cloud: &mut bool,
+    allow_cloud_thumb_download: &mut bool,
     custom_excluded_dirs: &mut Vec<PathBuf>,
     wheel_switch_image: &mut bool,
     enable_icc_color_mgmt: &mut bool,
@@ -45,36 +46,77 @@ pub fn show_settings_panel(
     let mut changed = false;
     let mut keep_open = *open;
 
-    egui::Window::new("rupic_settings_window")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .auto_sized()
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .frame(
-            egui::Frame::new()
-                .fill(theme::bg_surface())
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(16))
-                .stroke(Stroke::new(1.0_f32, theme::border_subtle())),
-        )
-        .show(ctx, |ui| {
-            ui.set_width(380.0);
-            let scroll_max_h = (ctx.screen_rect().height() - 160.0).clamp(320.0, 520.0);
-            // 自定义标题栏：无快捷键文字，右侧使用统一圆角矩形关闭图标
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(i18n::t("设置", "Settings"))
-                        .size(15.0)
-                        .strong()
-                        .color(theme::text_primary()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::win_close_button(ui).clicked() {
-                        keep_open = false;
+    let title = i18n::t("RuPic · 设置", "RuPic · Settings");
+    let (win_w, win_h) = (440.0_f32, 640.0_f32);
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([win_w, win_h])
+        .with_min_inner_size([390.0, 440.0])
+        .with_decorations(false);
+    if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+        builder = builder.with_position(egui::pos2(
+            ((mon.x - win_w) * 0.5).max(0.0),
+            ((mon.y - win_h) * 0.5).max(0.0),
+        ));
+    }
+
+    let vp_id = egui::ViewportId::from_hash_of("rupic_settings_viewport");
+    ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+        if vctx.input(|i| i.viewport().close_requested()) {
+            keep_open = false;
+            return;
+        }
+        let rounded_id = egui::Id::new("rupic_settings_dwm_rounded");
+        let did_round = vctx.data(|d| d.get_temp::<bool>(rounded_id)).unwrap_or(false);
+        if !did_round {
+            win_shell::apply_win11_round_by_title(title);
+            vctx.data_mut(|d| d.insert_temp(rounded_id, true));
+        }
+        let centered_id = egui::Id::new("rupic_settings_centered");
+        if !vctx.data(|d| d.get_temp::<bool>(centered_id)).unwrap_or(false) {
+            if let Some(mon) = vctx.input(|i| i.viewport().monitor_size) {
+                let sz = vctx
+                    .input(|i| i.viewport().outer_rect)
+                    .map(|r| r.size())
+                    .unwrap_or(egui::vec2(win_w, win_h));
+                let pos = egui::pos2(((mon.x - sz.x) * 0.5).max(0.0), ((mon.y - sz.y) * 0.5).max(0.0));
+                vctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                vctx.data_mut(|d| d.insert_temp(centered_id, true));
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::bg_surface())
+                    .inner_margin(Margin::same(16))
+                    .stroke(Stroke::new(1.0_f32, theme::border_subtle())),
+            )
+            .show(vctx, |ui| {
+                let ctx = vctx;
+                let scroll_max_h = (ctx.screen_rect().height() - 108.0).max(240.0);
+                // 自定义标题栏：支持拖动移动独立窗口
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::t("设置", "Settings"))
+                            .size(15.0)
+                            .strong()
+                            .color(theme::text_primary()),
+                    );
+                    let drag_w = (ui.available_width() - 32.0).max(40.0);
+                    let (_, drag_resp) = ui.allocate_exact_size(
+                        egui::vec2(drag_w, 22.0),
+                        egui::Sense::drag(),
+                    );
+                    if drag_resp.dragged_by(egui::PointerButton::Primary) {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::win_close_button(ui).clicked() {
+                            keep_open = false;
+                        }
+                    });
                 });
-            });
 
             ui.add_space(6.0);
             // 顶部横向大号粗体无衬底 Tab：常规 | AI 模型接入
@@ -848,6 +890,18 @@ pub fn show_settings_panel(
             {
                 changed = true;
             }
+            if ui
+                .checkbox(
+                    allow_cloud_thumb_download,
+                    i18n::t(
+                        "允许从云端拉取缩略图（不下载原图）",
+                        "Fetch cloud thumbnails without downloading originals",
+                    ),
+                )
+                .changed()
+            {
+                changed = true;
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -1143,6 +1197,13 @@ pub fn show_settings_panel(
             }
                 });
         });
+        if !keep_open {
+            vctx.data_mut(|d| {
+                d.remove::<bool>(rounded_id);
+                d.remove::<bool>(centered_id);
+            });
+        }
+    });
 
     *open = keep_open;
     changed

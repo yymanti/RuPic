@@ -15,6 +15,7 @@ use crate::library_db::{LibraryDb, PhotoRecord};
 use crate::scanner;
 use crate::ui::ai_window;
 use crate::ui::browser;
+use crate::ui::dedup_window;
 use crate::ui::editor;
 use crate::ui::filmstrip::{self, DockSide};
 use crate::ui::icons;
@@ -138,6 +139,7 @@ pub struct RuPicApp {
     min_image_kb: u64,
     filter_corrupt_images: bool,
     avoid_network_and_cloud: bool,
+    allow_cloud_thumb_download: bool,
     custom_excluded_dirs: Vec<PathBuf>,
     wheel_switch_image: bool,
     enable_icc_color_mgmt: bool,
@@ -181,6 +183,9 @@ pub struct RuPicApp {
     anim_last_step: std::time::Instant,
     anim_texture: Option<egui::TextureHandle>,
     detail_tile: Option<(ImageKey, egui::TextureHandle, egui::Rect)>,
+    toast_msg: Option<(String, std::time::Instant)>,
+    dedup_state: dedup_window::DedupState,
+    confirm_delete_dir: Option<PathBuf>,
 }
 
 impl RuPicApp {
@@ -230,6 +235,9 @@ impl RuPicApp {
             full_textures: HashMap::new(),
             thumb_textures: HashMap::new(),
             detail_tile: None,
+            toast_msg: None,
+            dedup_state: dedup_window::DedupState::default(),
+            confirm_delete_dir: None,
             viewer: ViewerState::default(),
             borderless: false,
             fullscreen: false,
@@ -250,6 +258,7 @@ impl RuPicApp {
             min_image_kb: cfg.min_image_kb,
             filter_corrupt_images: cfg.filter_corrupt_images,
             avoid_network_and_cloud: cfg.avoid_network_and_cloud,
+            allow_cloud_thumb_download: cfg.allow_cloud_thumb_download,
             custom_excluded_dirs: cfg.custom_excluded_dirs,
             wheel_switch_image: cfg.wheel_switch_image,
             enable_icc_color_mgmt: cfg.enable_icc_color_mgmt,
@@ -310,6 +319,8 @@ impl RuPicApp {
 
         crate::i18n::set_language(app.language);
         crate::color_mgmt::set_icc_enabled(app.enable_icc_color_mgmt);
+        crate::win_shell::set_allow_cloud_thumb_download(app.allow_cloud_thumb_download);
+        device_scanner::set_repaint_ctx(cc.egui_ctx.clone());
         let (up_tx, up_rx) = crossbeam_channel::unbounded();
         app.update_tx = up_tx;
         app.update_rx = up_rx;
@@ -326,8 +337,9 @@ impl RuPicApp {
                 if let Ok(db) = LibraryDb::open() {
                     app.timeline_records = db.query_timeline(1_000_000);
                 }
+                device_scanner::ensure_watchers_started(app.scan_options());
                 if app.has_scanned_once {
-                    device_scanner::ensure_watchers_started(app.scan_options());
+                    app.device_scanner.start_incremental_sync(app.scan_options());
                 }
                 match app.startup_screen {
                     StartupScreen::Home => {
@@ -390,6 +402,7 @@ impl RuPicApp {
             min_image_kb: self.min_image_kb,
             filter_corrupt_images: self.filter_corrupt_images,
             avoid_network_and_cloud: self.avoid_network_and_cloud,
+            allow_cloud_thumb_download: self.allow_cloud_thumb_download,
             custom_excluded_dirs: self.custom_excluded_dirs.clone(),
             wheel_switch_image: self.wheel_switch_image,
             enable_icc_color_mgmt: self.enable_icc_color_mgmt,
@@ -430,6 +443,10 @@ impl RuPicApp {
         }
     }
 
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_msg = Some((msg.into(), std::time::Instant::now()));
+    }
+
     fn toggle_favorite(&mut self, path: &Path) {
         let now_fav = if self.favorites.contains(path) {
             self.favorites.remove(path);
@@ -440,6 +457,11 @@ impl RuPicApp {
         };
         if let Ok(db) = LibraryDb::open() {
             db.set_favorite(path, now_fav);
+        }
+        if now_fav {
+            self.show_toast(crate::i18n::t("已加入收藏", "Added to Favorites"));
+        } else {
+            self.show_toast(crate::i18n::t("已取消收藏", "Removed from Favorites"));
         }
     }
 
@@ -493,7 +515,7 @@ impl RuPicApp {
             self.detail_tile = None;
             return;
         };
-        if img.orig_rgba.is_none() {
+        if !img.has_detail_source() {
             self.detail_tile = None;
             return;
         }
@@ -523,7 +545,7 @@ impl RuPicApp {
         let u1 = (vis.max.x + pad_x).clamp(0.0, 1.0);
         let v1 = (vis.max.y + pad_y).clamp(0.0, 1.0);
         if let Some((cw, ch, rgba, [cu0, cv0, cu1, cv1])) =
-            img.crop_orig_region([u0, v0, u1, v1], 2048)
+            img.decode_detail_region([u0, v0, u1, v1], 2048)
         {
             let color_img = egui::ColorImage::from_rgba_unmultiplied(
                 [cw as usize, ch as usize],
@@ -605,6 +627,7 @@ impl RuPicApp {
         self.edit_session = None;
         self.scroll_filmstrip_to_active = true;
         self.thumb_textures.clear();
+        self.cache.request_thumb(&self.files[idx]);
         self.cache.prefetch_window(&self.files, self.current_index, 0);
     }
 
@@ -830,6 +853,8 @@ impl RuPicApp {
             if let Ok(db) = LibraryDb::open() {
                 db.remove_path(path);
             }
+            self.cache.invalidate_path(path);
+            self.selected_paths.remove(path);
             self.timeline_records.retain(|r| r.path != path);
             if let Some(pos) = self.files.iter().position(|p| p == path) {
                 self.files.remove(pos);
@@ -838,12 +863,111 @@ impl RuPicApp {
                     self.embedded_viewer = false;
                 } else {
                     self.current_index = pos.min(self.files.len() - 1);
+                    self.viewer.reset_view();
+                    self.scroll_filmstrip_to_active = true;
                     self.cache
                         .prefetch_window(&self.files, self.current_index, 0);
                 }
             }
+            self.detail_tile = None;
+            if self.anim_key.as_ref().is_some_and(|k| k.path == path) {
+                self.anim_key = None;
+                self.anim_texture = None;
+            }
             self.thumb_textures.remove(path);
             self.full_textures.retain(|k, _| k.path != path);
+        }
+    }
+
+    fn unique_dest_path(dest_dir: &Path, src: &Path) -> PathBuf {
+        let fname = src.file_name().unwrap_or_default();
+        let candidate = dest_dir.join(fname);
+        if !candidate.exists() {
+            return candidate;
+        }
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image");
+        let ext = src.extension().and_then(|e| e.to_str());
+        for i in 1..10000 {
+            let name = match ext {
+                Some(e) => format!("{stem}_{i}.{e}"),
+                None => format!("{stem}_{i}"),
+            };
+            let p = dest_dir.join(name);
+            if !p.exists() {
+                return p;
+            }
+        }
+        candidate
+    }
+
+    fn move_images_to_folder(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(dest_dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let mut moved = 0usize;
+        let db = LibraryDb::open().ok();
+        for src in paths {
+            if src.parent() == Some(dest_dir.as_path()) {
+                continue;
+            }
+            let dst = Self::unique_dest_path(&dest_dir, &src);
+            let ok = if std::fs::rename(&src, &dst).is_ok() {
+                true
+            } else if let Ok(src_len) = std::fs::metadata(&src).map(|m| m.len()) {
+                if std::fs::copy(&src, &dst).is_ok()
+                    && std::fs::metadata(&dst).is_ok_and(|m| m.len() == src_len)
+                {
+                    let _ = std::fs::remove_file(&src);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if ok {
+                moved += 1;
+                let was_fav = self.favorites.remove(&src);
+                if was_fav {
+                    self.favorites.insert(dst.clone());
+                }
+                if let Some(ref db) = db {
+                    db.remove_path(&src);
+                    if was_fav {
+                        db.set_favorite(&src, false);
+                        db.set_favorite(&dst, true);
+                    }
+                }
+                self.cache.invalidate_path(&src);
+                self.selected_paths.remove(&src);
+                self.timeline_records.retain(|r| r.path != src);
+                if let Some(pos) = self.files.iter().position(|p| p == &src) {
+                    self.files.remove(pos);
+                    if self.files.is_empty() {
+                        self.current_index = 0;
+                        self.embedded_viewer = false;
+                    } else {
+                        self.current_index = pos.min(self.files.len() - 1);
+                    }
+                }
+                self.thumb_textures.remove(&src);
+                self.full_textures.retain(|k, _| k.path != src);
+            }
+        }
+        self.dir_tree.reprobe_dir(&dest_dir);
+        if moved > 0 {
+            self.show_toast(format!(
+                "{} {} {}",
+                crate::i18n::t("已移动", "Moved"),
+                moved,
+                crate::i18n::t("张图片", "images")
+            ));
         }
     }
 
@@ -1008,6 +1132,10 @@ impl RuPicApp {
             }
             if ca.toggle_favorite {
                 self.toggle_favorite(p);
+            }
+            if ca.move_to_folder {
+                let owned = p.clone();
+                self.move_images_to_folder(vec![owned]);
             }
             if ca.delete_to_recycle_bin {
                 let owned = p.clone();
@@ -1315,8 +1443,19 @@ impl RuPicApp {
             &img.rgba,
         )?;
 
-        if self.full_textures.len() >= 6 {
-            if let Some(evict_key) = self.full_textures.keys().find(|k| *k != &key).cloned() {
+        if self.full_textures.len() >= 8 {
+            if let Some(evict_key) = self
+                .full_textures
+                .keys()
+                .filter(|k| *k != &key)
+                .max_by_key(|k| {
+                    self.files
+                        .iter()
+                        .position(|p| p == &k.path)
+                        .map_or(usize::MAX, |pos| pos.abs_diff(self.current_index))
+                })
+                .cloned()
+            {
                 self.full_textures.remove(&evict_key);
             }
         }
@@ -1343,7 +1482,9 @@ impl RuPicApp {
                 continue;
             }
             if let Some(img) = self.cache.get_full(path, 0) {
-                if (img.width as u64).saturating_mul(img.height as u64) > 8_000_000 {
+                if (img.width as u64).saturating_mul(img.height as u64)
+                    > crate::image_loader::MAX_SAFE_TEXTURE_PIXELS
+                {
                     continue;
                 }
                 let Some(tex) = upload_rgba_texture(
@@ -1355,12 +1496,18 @@ impl RuPicApp {
                 ) else {
                     continue;
                 };
-                if self.full_textures.len() >= 6 {
+                if self.full_textures.len() >= 8 {
                     let active_path = self.files.get(self.current_index);
                     if let Some(evict_key) = self
                         .full_textures
                         .keys()
-                        .find(|k| Some(&k.path) != active_path && *k != &key)
+                        .filter(|k| Some(&k.path) != active_path && *k != &key)
+                        .max_by_key(|k| {
+                            self.files
+                                .iter()
+                                .position(|p| p == &k.path)
+                                .map_or(usize::MAX, |pos| pos.abs_diff(self.current_index))
+                        })
                         .cloned()
                     {
                         self.full_textures.remove(&evict_key);
@@ -1573,6 +1720,15 @@ impl RuPicApp {
                                         }
                                         if ui.button(crate::i18n::tr(crate::i18n::Tr::Settings)).clicked() {
                                             self.show_settings = true;
+                                        }
+                                        if ui
+                                            .button(crate::i18n::t(
+                                                "清理相同/相似图片",
+                                                "Clean Duplicates & Similar",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.dedup_state.open = true;
                                         }
                                         let scanning = self
                                             .device_scanner
@@ -2464,10 +2620,28 @@ impl eframe::App for RuPicApp {
                                                     .as_ref()
                                                     .is_some_and(|p| self.favorites.contains(p)),
                                             );
-                                        } else if active_path_clone.is_some() && files_len > 0 {
-                                            ui.centered_and_justified(|ui| {
-                                                ui.spinner();
-                                            });
+                                        } else if let Some(ref p) = active_path_clone {
+                                            if let Some(thumb) = thumb_textures.get(p) {
+                                                embedded_canvas_action = viewer::render_image_canvas(
+                                                    ui,
+                                                    ctx,
+                                                    thumb,
+                                                    &mut viewer_state,
+                                                    false,
+                                                    true,
+                                                    true,
+                                                    self.show_checkerboard,
+                                                    wheel_switch,
+                                                    false,
+                                                    &self.ai_profile.enabled_providers(),
+                                                    None,
+                                                    self.favorites.contains(p),
+                                                );
+                                            } else if files_len > 0 {
+                                                ui.centered_and_justified(|ui| {
+                                                    ui.spinner();
+                                                });
+                                            }
                                         }
                                     });
                             },
@@ -2565,6 +2739,17 @@ impl eframe::App for RuPicApp {
                         }
                         if let Some(path) = tl_act.toggle_favorite {
                             self.toggle_favorite(&path);
+                        }
+                        if tl_act.move_selected {
+                            let targets: Vec<PathBuf> = self.selected_paths.drain().collect();
+                            self.selection_anchor = None;
+                            self.move_images_to_folder(targets);
+                        }
+                        if let Some(path) = tl_act.move_path {
+                            self.move_images_to_folder(vec![path]);
+                        }
+                        if let Some(paths) = tl_act.drag_out_paths {
+                            let _ = crate::win_shell::start_file_drag(&paths);
                         }
                         if tl_act.delete_selected {
                             self.delete_selected_images();
@@ -2783,10 +2968,28 @@ impl eframe::App for RuPicApp {
                                                 .as_ref()
                                                 .is_some_and(|p| self.favorites.contains(p)),
                                         );
-                                    } else if active_path_clone.is_some() && files_len > 0 {
-                                        ui.centered_and_justified(|ui| {
-                                            ui.spinner();
-                                        });
+                                    } else if let Some(ref p) = active_path_clone {
+                                        if let Some(thumb) = thumb_textures.get(p) {
+                                            embedded_canvas_action = viewer::render_image_canvas(
+                                                ui,
+                                                ctx,
+                                                thumb,
+                                                &mut viewer_state,
+                                                false,
+                                                true,
+                                                true,
+                                                self.show_checkerboard,
+                                                wheel_switch,
+                                                false,
+                                                &self.ai_profile.enabled_providers(),
+                                                None,
+                                                self.favorites.contains(p),
+                                            );
+                                        } else if files_len > 0 {
+                                            ui.centered_and_justified(|ui| {
+                                                ui.spinner();
+                                            });
+                                        }
                                     }
                                 });
                         },
@@ -2868,6 +3071,20 @@ impl eframe::App for RuPicApp {
                     }
                     if let Some(path) = act.toggle_favorite {
                         self.toggle_favorite(&path);
+                    }
+                    if act.move_selected {
+                        let targets: Vec<PathBuf> = self.selected_paths.drain().collect();
+                        self.selection_anchor = None;
+                        self.move_images_to_folder(targets);
+                    }
+                    if let Some(path) = act.move_path {
+                        self.move_images_to_folder(vec![path]);
+                    }
+                    if let Some(paths) = act.drag_out_paths {
+                        let _ = crate::win_shell::start_file_drag(&paths);
+                    }
+                    if let Some(dir) = act.delete_dir {
+                        self.confirm_delete_dir = Some(dir);
                     }
                     if act.delete_selected {
                         self.delete_selected_images();
@@ -2961,6 +3178,9 @@ impl eframe::App for RuPicApp {
                     self.scroll_filmstrip_to_active = false;
                     if let Some(idx) = act.select_index {
                         self.go_to(idx);
+                    }
+                    if let Some(p) = act.drag_out_path {
+                        let _ = crate::win_shell::start_file_drag(&[p]);
                     }
                     if act.open_settings {
                         self.show_settings = true;
@@ -3196,6 +3416,7 @@ impl eframe::App for RuPicApp {
             &mut self.min_image_kb,
             &mut self.filter_corrupt_images,
             &mut self.avoid_network_and_cloud,
+            &mut self.allow_cloud_thumb_download,
             &mut self.custom_excluded_dirs,
             &mut self.wheel_switch_image,
             &mut self.enable_icc_color_mgmt,
@@ -3251,6 +3472,300 @@ impl eframe::App for RuPicApp {
                         crate::i18n::t("检查更新失败", "Update check failed").to_owned(),
                     );
                 }
+            }
+        }
+
+        if self.dedup_state.poll_events() {
+            ctx.request_repaint();
+        }
+        // 轮询异步批量删除回收站事件（分块更新 UI，绝不卡住主线程）
+        let mut del_chunks: Vec<(Vec<PathBuf>, usize)> = Vec::new();
+        let mut del_finished: Option<(usize, usize)> = None;
+        if let Some(ref drx) = self.dedup_state.delete_rx {
+            while let Ok(ev) = drx.try_recv() {
+                match ev {
+                    dedup_window::DedupDeleteEvent::ChunkDone { deleted, failed } => {
+                        del_chunks.push((deleted, failed));
+                    }
+                    dedup_window::DedupDeleteEvent::Finished {
+                        total_deleted,
+                        total_failed,
+                    } => {
+                        del_finished = Some((total_deleted, total_failed));
+                    }
+                }
+            }
+        }
+        for (deleted, failed) in del_chunks {
+            self.dedup_state.delete_done += deleted.len() + failed;
+            if !deleted.is_empty() {
+                let del_set: HashSet<&PathBuf> = deleted.iter().collect();
+                for p in &deleted {
+                    self.cache.invalidate_path(p);
+                }
+                self.timeline_records.retain(|r| !del_set.contains(&r.path));
+                self.files.retain(|p| !del_set.contains(p));
+                self.selected_paths.retain(|p| !del_set.contains(p));
+                self.favorites.retain(|p| !del_set.contains(p));
+                self.thumb_textures.retain(|p, _| !del_set.contains(p));
+                self.full_textures.retain(|k, _| !del_set.contains(&k.path));
+                if self.files.is_empty() {
+                    self.current_index = 0;
+                    self.embedded_viewer = false;
+                } else {
+                    self.current_index = self.current_index.min(self.files.len() - 1);
+                }
+                self.dedup_state.prune_deleted(&deleted);
+            }
+            ctx.request_repaint();
+        }
+        if let Some((total_deleted, total_failed)) = del_finished {
+            self.dedup_state.deleting = false;
+            self.dedup_state.delete_rx = None;
+            if total_failed > 0 {
+                self.show_toast(format!(
+                    "{} {} {}（{} {}）",
+                    crate::i18n::t("已移入回收站", "Moved to Recycle Bin"),
+                    total_deleted,
+                    crate::i18n::t("张图片", "images"),
+                    crate::i18n::t("失败", "failed"),
+                    total_failed
+                ));
+            } else {
+                self.show_toast(format!(
+                    "{} {} {}",
+                    crate::i18n::t("已移入回收站", "Moved to Recycle Bin"),
+                    total_deleted,
+                    crate::i18n::t("张图片", "images")
+                ));
+            }
+            ctx.request_repaint();
+        }
+        let dedup_act = dedup_window::show_dedup_window(
+            ctx,
+            &mut self.dedup_state,
+            self.current_dir.is_some(),
+            &mut self.cache,
+            &mut self.thumb_textures,
+        );
+        if dedup_act.start_scan {
+            let candidates: Vec<PathBuf> = match self.dedup_state.scope {
+                crate::dedup::DedupScope::CurrentFolder => self
+                    .current_dir
+                    .as_deref()
+                    .map(|d| scanner::scan_directory(d, false))
+                    .unwrap_or_default(),
+                crate::dedup::DedupScope::CurrentFolderRecursive => self
+                    .current_dir
+                    .as_deref()
+                    .map(|d| scanner::scan_directory(d, true))
+                    .unwrap_or_default(),
+                crate::dedup::DedupScope::WholeLibrary => {
+                    if self.timeline_records.is_empty() {
+                        if let Ok(db) = LibraryDb::open() {
+                            self.timeline_records = db.query_timeline(1_000_000);
+                        }
+                    }
+                    self.timeline_records.iter().map(|r| r.path.clone()).collect()
+                }
+            };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = crossbeam_channel::unbounded();
+            self.dedup_state.cancel = cancel.clone();
+            self.dedup_state.rx = Some(rx);
+            self.dedup_state.scanning = true;
+            self.dedup_state.groups.clear();
+            self.dedup_state.confirm_delete = false;
+            crate::dedup::spawn_dedup_scan(
+                candidates,
+                self.favorites.clone(),
+                self.dedup_state.include_similar,
+                self.dedup_state.level,
+                self.dedup_state.protect_app_assets,
+                cancel,
+                tx,
+                Some(ctx.clone()),
+            );
+        }
+        if !dedup_act.delete_paths.is_empty() && !self.dedup_state.deleting {
+            let paths = dedup_act.delete_paths;
+            let total = paths.len();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            self.dedup_state.deleting = true;
+            self.dedup_state.delete_done = 0;
+            self.dedup_state.delete_total = total;
+            self.dedup_state.delete_rx = Some(rx);
+            self.dedup_state.confirm_delete = false;
+            let repaint_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let mut db = LibraryDb::open().ok();
+                let mut total_deleted = 0usize;
+                let mut total_failed = 0usize;
+                for chunk in paths.chunks(50) {
+                    let (deleted, failed) = if crate::win_shell::delete_batch_to_recycle_bin(chunk).is_ok() {
+                        (chunk.to_vec(), 0usize)
+                    } else {
+                        let mut ok_list = Vec::new();
+                        let mut fail_cnt = 0usize;
+                        for p in chunk {
+                            if crate::win_shell::delete_to_recycle_bin(p).is_ok() {
+                                ok_list.push(p.clone());
+                            } else {
+                                fail_cnt += 1;
+                            }
+                        }
+                        (ok_list, fail_cnt)
+                    };
+                    if let Some(ref mut db) = db {
+                        db.remove_paths_batch(&deleted);
+                    }
+                    total_deleted += deleted.len();
+                    total_failed += failed;
+                    let _ = tx.send(dedup_window::DedupDeleteEvent::ChunkDone { deleted, failed });
+                    repaint_ctx.request_repaint();
+                }
+                let _ = tx.send(dedup_window::DedupDeleteEvent::Finished {
+                    total_deleted,
+                    total_failed,
+                });
+                repaint_ctx.request_repaint();
+            });
+        }
+        if let Some(p) = dedup_act.open_preview {
+            spawn_new_viewer_window(&p);
+        }
+        if let Some(p) = dedup_act.reveal_in_explorer {
+            crate::win_shell::reveal_in_explorer(&p);
+        }
+
+        if let Some(dir) = self.confirm_delete_dir.clone() {
+            let mut keep_open = true;
+            let mut do_delete = false;
+            egui::Window::new(crate::i18n::t("确认删除文件夹", "Confirm Delete Folder"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .open(&mut keep_open)
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(
+                        egui::RichText::new(crate::i18n::t(
+                            "将把以下文件夹及其所有内容移入系统回收站：",
+                            "Move this folder and all its contents to Recycle Bin:",
+                        ))
+                        .size(12.5),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(dir.to_string_lossy())
+                            .size(11.5)
+                            .color(theme::text_muted()),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(crate::i18n::t(
+                                        "移入回收站",
+                                        "Move to Recycle Bin",
+                                    ))
+                                    .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(220, 38, 38))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            do_delete = true;
+                        }
+                        if ui.button(crate::i18n::t("取消", "Cancel")).clicked() {
+                            self.confirm_delete_dir = None;
+                        }
+                    });
+                });
+            if !keep_open {
+                self.confirm_delete_dir = None;
+            }
+            if do_delete {
+                self.confirm_delete_dir = None;
+                match crate::win_shell::delete_to_recycle_bin(&dir) {
+                    Ok(()) => {
+                        if let Ok(db) = LibraryDb::open() {
+                            db.remove_dir_prefix(&dir);
+                        }
+                        self.timeline_records.retain(|r| !r.path.starts_with(&dir));
+                        self.favorites.retain(|p| !p.starts_with(&dir));
+                        self.files.retain(|p| !p.starts_with(&dir));
+                        self.selected_paths.retain(|p| !p.starts_with(&dir));
+                        if self.current_dir.as_ref().is_some_and(|c| c.starts_with(&dir)) {
+                            self.current_dir = None;
+                            self.embedded_viewer = false;
+                        }
+                        if let Some(parent) = dir.parent() {
+                            self.dir_tree.reprobe_dir(parent);
+                        }
+                        self.show_toast(crate::i18n::t(
+                            "已将文件夹移入回收站",
+                            "Folder moved to Recycle Bin",
+                        ));
+                    }
+                    Err(e) => {
+                        self.show_toast(format!(
+                            "{}: {e}",
+                            crate::i18n::t("删除文件夹失败", "Failed to delete folder")
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((msg, shown_at)) = self.toast_msg.clone() {
+            let elapsed = shown_at.elapsed().as_secs_f32();
+            let duration = 2.0_f32;
+            if elapsed >= duration {
+                self.toast_msg = None;
+            } else {
+                let fade = if elapsed > duration - 0.35 {
+                    ((duration - elapsed) / 0.35).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let alpha = (fade * 240.0) as u8;
+                egui::Area::new(egui::Id::new("rupic_toast"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -56.0))
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        let bg = theme::bg_surface();
+                        let fg = theme::text_primary();
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    theme::accent().r(),
+                                    theme::accent().g(),
+                                    theme::accent().b(),
+                                    (fade * 180.0) as u8,
+                                ),
+                            ))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::symmetric(16, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(msg).size(12.5).color(
+                                        Color32::from_rgba_unmultiplied(
+                                            fg.r(),
+                                            fg.g(),
+                                            fg.b(),
+                                            (fade * 255.0) as u8,
+                                        ),
+                                    ),
+                                );
+                            });
+                    });
+                ctx.request_repaint_after(std::time::Duration::from_millis(32));
             }
         }
 

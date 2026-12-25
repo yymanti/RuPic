@@ -66,23 +66,78 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     ai.count().cmp(&bi.count())
 }
 
+/// 递归扫描时跳过的重型系统/构建/缓存目录
+pub const SKIP_RECURSIVE_DIRS: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "windowsapps",
+    "node_modules",
+    ".git",
+    ".cargo",
+    "target",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
+
 /// 扫描目录下的支持图片文件，按路径自然序排列
 pub fn scan_directory(dir: &Path, recursive: bool) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    scan_directory_cancellable(dir, recursive, &cancel, |mut batch| {
+        files.append(&mut batch);
+    });
+    files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    files
+}
+
+/// 可取消、分批流式输出的支持图片扫描（避免点击 C 盘等大目录时界面卡死）
+pub fn scan_directory_cancellable(
+    dir: &Path,
+    recursive: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_batch: impl FnMut(Vec<PathBuf>),
+) {
+    use std::sync::atomic::Ordering;
     let mut walker = WalkDir::new(dir).follow_links(false);
     if !recursive {
         walker = walker.max_depth(1);
     }
 
-    let mut files: Vec<PathBuf> = walker
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .filter(|p| is_supported_image(p))
-        .collect();
+    let mut batch = Vec::with_capacity(200);
+    let iter = walker.into_iter().filter_entry(|e| {
+        if !recursive || e.depth() == 0 || !e.file_type().is_dir() {
+            return true;
+        }
+        let Some(name) = e.file_name().to_str() else {
+            return true;
+        };
+        !SKIP_RECURSIVE_DIRS.contains(&name.to_ascii_lowercase().as_str())
+    });
 
-    files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-    files
+    for entry in iter.filter_map(Result::ok) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if entry.file_type().is_file() {
+            let p = entry.into_path();
+            if is_supported_image(&p) {
+                batch.push(p);
+                if batch.len() >= 200 {
+                    on_batch(std::mem::take(&mut batch));
+                }
+            }
+        }
+    }
+    if !batch.is_empty() && !cancel.load(Ordering::Relaxed) {
+        on_batch(batch);
+    }
 }
 
 /// 按指定规则对图片列表排序

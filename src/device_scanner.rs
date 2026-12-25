@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -134,6 +134,7 @@ pub struct DeviceScanner {
     pub is_running: Arc<AtomicBool>,
     pub is_paused: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
+    pub sync_running: Arc<AtomicBool>,
 }
 
 impl Default for DeviceScanner {
@@ -144,6 +145,7 @@ impl Default for DeviceScanner {
             is_running: Arc::new(AtomicBool::new(false)),
             is_paused: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            sync_running: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -244,6 +246,114 @@ impl DeviceScanner {
         self.is_paused.store(!cur, Ordering::Relaxed);
     }
 
+    /// 静默增量同步：打开图片库时在后台检查新增/修改/删除的文件，不强制切换视图
+    pub fn start_incremental_sync(&self, opts: ScanOptions) {
+        if self.is_running.load(Ordering::Relaxed)
+            || self.sync_running.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let sync_running = self.sync_running.clone();
+        let stop_flag = self.stop_flag.clone();
+        thread::spawn(move || {
+            let mut db = match LibraryDb::open() {
+                Ok(d) => d,
+                Err(_) => {
+                    sync_running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            let before_prune = db.query_timeline(1_000_000);
+            let before_len = before_prune.len();
+            let mut known: std::collections::HashMap<PathBuf, (i64, u64)> = before_prune
+                .into_iter()
+                .map(|r| (r.path, (r.modified_ts, r.file_size)))
+                .collect();
+            db.prune_excluded(opts.avoid_network_and_cloud);
+            let after_prune = db.query_timeline(1_000_000);
+            if after_prune.len() != before_len {
+                known = after_prune
+                    .into_iter()
+                    .map(|r| (r.path, (r.modified_ts, r.file_size)))
+                    .collect();
+                notify_library_dirty();
+            }
+
+            let custom_excluded_lower: Vec<String> = opts
+                .custom_excluded_dirs
+                .iter()
+                .map(|p| {
+                    p.to_string_lossy()
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let mut candidate_batch: Vec<PathBuf> = Vec::with_capacity(200);
+            for root in win_shell::list_fixed_drives() {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let walker = WalkDir::new(&root)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(|e| !is_excluded_dir(e, &custom_excluded_lower));
+
+                for entry in walker.filter_map(Result::ok) {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let path = entry.into_path();
+                    if !scanner::is_supported_image(&path) {
+                        continue;
+                    }
+                    let needs_update = match (std::fs::metadata(&path), known.get(&path)) {
+                        (Ok(meta), Some(&(prev_ts, prev_sz))) => {
+                            let sz = meta.len();
+                            let ts = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            sz != prev_sz || ts != prev_ts
+                        }
+                        (Ok(_), None) => true,
+                        _ => false,
+                    };
+                    if needs_update {
+                        candidate_batch.push(path);
+                        if candidate_batch.len() >= 200 {
+                            let records: Vec<PhotoRecord> = candidate_batch
+                                .par_drain(..)
+                                .filter_map(|p| build_record(p, &opts))
+                                .collect();
+                            if !records.is_empty() {
+                                let _ = db.upsert_batch(&records);
+                                notify_library_dirty();
+                            }
+                        }
+                    }
+                }
+            }
+            if !candidate_batch.is_empty() && !stop_flag.load(Ordering::Relaxed) {
+                let records: Vec<PhotoRecord> = candidate_batch
+                    .par_drain(..)
+                    .filter_map(|p| build_record(p, &opts))
+                    .collect();
+                if !records.is_empty() {
+                    let _ = db.upsert_batch(&records);
+                    notify_library_dirty();
+                }
+            }
+            sync_running.store(false, Ordering::SeqCst);
+        });
+    }
+
     #[allow(dead_code)]
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
@@ -252,6 +362,18 @@ impl DeviceScanner {
 
 static LIBRARY_DIRTY: AtomicBool = AtomicBool::new(false);
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+pub fn set_repaint_ctx(ctx: eframe::egui::Context) {
+    let _ = REPAINT_CTX.set(ctx);
+}
+
+pub fn notify_library_dirty() {
+    LIBRARY_DIRTY.store(true, Ordering::Release);
+    if let Some(ctx) = REPAINT_CTX.get() {
+        ctx.request_repaint();
+    }
+}
 
 pub fn take_library_dirty() -> bool {
     LIBRARY_DIRTY.swap(false, Ordering::AcqRel)
@@ -328,17 +450,17 @@ pub fn start_watcher(dir: PathBuf, opts: ScanOptions) {
                 match ev.kind {
                     EventKind::Remove(_) => {
                         db.remove_path(&p);
-                        LIBRARY_DIRTY.store(true, Ordering::Release);
+                        notify_library_dirty();
                     }
                     EventKind::Create(_) | EventKind::Modify(_) => {
                         if p.is_file() {
                             if let Some(rec) = build_record(p, &opts) {
                                 let _ = db.upsert_batch(&[rec]);
-                                LIBRARY_DIRTY.store(true, Ordering::Release);
+                                notify_library_dirty();
                             }
                         } else {
                             db.remove_path(&p);
-                            LIBRARY_DIRTY.store(true, Ordering::Release);
+                            notify_library_dirty();
                         }
                     }
                     _ => {}

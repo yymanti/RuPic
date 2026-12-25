@@ -282,20 +282,27 @@ impl ImageCache {
         let _ = self.dims_tx.send(p);
     }
 
+    pub fn clear_thumb_skipped(&mut self) {
+        self.thumb_skipped.clear();
+    }
+
     pub fn invalidate_path(&mut self, path: &Path) {
         crate::win_shell::invalidate_cloud_cache(path);
         self.thumb_inflight.remove(path);
         self.thumb_skipped.remove(path);
         self.thumb_entries.remove(path);
+        self.thumb_order.retain(|p| p != path);
         self.dims_inflight.remove(path);
         self.dims_skipped.remove(path);
         self.dims_entries.remove(path);
+        self.dims_inflight.remove(path);
         self.full_inflight.retain(|k| k.path != path);
         self.full_errors.retain(|k, _| k.path != path);
+        self.full_order.retain(|k| k.path != path);
         let mut freed = 0usize;
         self.full_entries.retain(|k, v| {
             if k.path == path {
-                freed += v.rgba.len();
+                freed += v.rgba.len() + v.orig_rgba.as_ref().map_or(0, Vec::len);
                 false
             } else {
                 true
@@ -353,7 +360,9 @@ impl ImageCache {
         while self.full_bytes > self.max_full_bytes && self.full_order.len() > 2 {
             if let Some(old) = self.full_order.pop_front() {
                 if let Some(removed) = self.full_entries.remove(&old) {
-                    self.full_bytes = self.full_bytes.saturating_sub(removed.rgba.len());
+                    let bytes =
+                        removed.rgba.len() + removed.orig_rgba.as_ref().map_or(0, Vec::len);
+                    self.full_bytes = self.full_bytes.saturating_sub(bytes);
                 }
             }
         }

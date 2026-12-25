@@ -131,6 +131,43 @@ impl LibraryDb {
         );
     }
 
+    pub fn remove_paths_batch(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let Ok(tx) = self.conn.transaction() else {
+            return;
+        };
+        {
+            let Ok(mut stmt_p) = tx.prepare_cached("DELETE FROM photos WHERE path = ?1") else {
+                return;
+            };
+            let Ok(mut stmt_f) = tx.prepare_cached("DELETE FROM favorites WHERE path = ?1") else {
+                return;
+            };
+            for p in paths {
+                let s = p.to_string_lossy();
+                let _ = stmt_p.execute(params![s.as_ref()]);
+                let _ = stmt_f.execute(params![s.as_ref()]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    pub fn remove_dir_prefix(&self, dir: &Path) {
+        let base = dir.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
+        let like_bs = format!("{base}\\%");
+        let like_fs = format!("{base}/%");
+        let _ = self.conn.execute(
+            "DELETE FROM photos WHERE path = ?1 OR path LIKE ?2 OR path LIKE ?3",
+            params![base, like_bs, like_fs],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM favorites WHERE path = ?1 OR path LIKE ?2 OR path LIKE ?3",
+            params![base, like_bs, like_fs],
+        );
+    }
+
     /// 清理不存在的路径，以及（开启避开云端时）已入库的云端占位文件
     pub fn prune_excluded(&mut self, avoid_cloud: bool) {
         let all = self.query_timeline(1_000_000);

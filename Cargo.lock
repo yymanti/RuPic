@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "rupic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "eframe",
